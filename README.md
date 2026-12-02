@@ -1,5 +1,7 @@
 # Resideo — Home Assistant integration
 
+## An experimental fork of sfcodes/ha-resideo with additional equipment, sensor, and control support. 
+
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5)](https://hacs.xyz/docs/faq/custom_repositories/)
 [![GitHub release](https://img.shields.io/github/v/release/redux777/ha-resideo)](https://github.com/redux777/ha-resideo/releases)
 [![CI](https://github.com/redux777/ha-resideo/actions/workflows/ci.yml/badge.svg)](https://github.com/redux777/ha-resideo/actions/workflows/ci.yml)
