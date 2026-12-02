@@ -25,6 +25,7 @@ from .capture import ResideoCapture
 from .const import CONF_REFRESH_TOKEN, DOMAIN, PLATFORMS
 from .coordinator import ResideoConfigEntry, ResideoDataUpdateCoordinator
 from .entity import thermostat_device_info
+from .frontend import async_register_frontend
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -87,6 +88,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ResideoConfigEntry) -> b
         )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coordinator.async_update_listeners()
+    await async_register_frontend(hass)
     return True
 
 

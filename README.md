@@ -49,6 +49,8 @@ Entities only appear when your hardware actually supports them — no dead tiles
 | Discharge / Return duct temperature & ΔT | `sensor` | Exposed when EIM supply/return duct probes are wired (`DuctTemperature`) |
 | Humidifier / Dehumidifier | `binary_sensor`, `sensor` | Live running states, target setpoints, deadband, away dehumidification, and window condensation protection |
 | Active HVAC stages (1–4) | `binary_sensor`, `sensor` | Individual stage relay binary sensors (`StagesOn[0..3]`) and active demand mode |
+| HVAC status summary | `sensor` | Human-readable running mode, active stage, demand %, and backup heat status |
+| Backup heat active | `binary_sensor` | `On` when electric aux or secondary fossil-fuel backup heating is energized |
 | Priority mode & Room priority | `select`, `switch`, `sensor` | Switch between **PickARoom** and **FollowMe**, toggle individual rooms in/out of temperature averaging, and view active priority rooms |
 | Carbon dioxide, VOC | `sensor` | Air-quality models only |
 | Connectivity | `binary_sensor` | Reports **Disconnected** when the thermostat drops offline |
@@ -89,6 +91,29 @@ away active, and Commercial mode binary sensors.
 | Battery, Signal strength, Status | `sensor` | Diagnostic |
 
 <img align="right" width="300" src="https://raw.githubusercontent.com/sfcodes/ha-resideo/main/docs/images/device-page.png" alt="Resideo thermostat device page in Home Assistant">
+
+## Bundled Thermostat Card & More-Info Flyout
+
+As of `v0.5.0`, the integration bundles `/resideo/resideo-thermostat-card.js` automatically — no HACS entry or manual Lovelace resource registration is required. Native Thermostat dashboard cards and the default Thermostat **More Info** flyout are automatically augmented for Resideo thermostats with an interactive **Customize** drawer (or add `custom:resideo-thermostat-card` manually with full visual editor support):
+
+- **HVAC status & staging**: Running mode (`Heating` / `Cooling` / `Emergency Heat` / `Fan Running` / `Idle`), demand %, `S1`/`S2`/`AUX` stage pills, active hold badge, backup heat state, and filter/fault alerts.
+- **Room priority & scheduling**: One-tap `Pick a Room` / `Follow Me` switcher, expandable room temperature/occupancy chips, Schedule toggle, 1-tap `Resume`, Emergency Heat toggle, and `Feels Like` / `Adaptive Recovery` switches.
+- **Humidity, duct & IAQ**: Humidify/Dehumidify setpoint steppers, Supply/Return/`ΔT` duct temps, and `CO₂` / `VOC` air quality readouts.
+
+<table>
+  <tr>
+    <th align="center">Augmented Dashboard Card</th>
+    <th align="center">More-Info Flyout &amp; Customize Drawer</th>
+  </tr>
+  <tr>
+    <td align="center" valign="top">
+      <img src="docs/images/thermostat-card-augmented.png" width="380" alt="Augmented Resideo Thermostat dashboard card" />
+    </td>
+    <td align="center" valign="top">
+      <img src="docs/images/thermostat-flyout-customize.png" width="380" alt="Thermostat More-Info flyout with Customize drawer" />
+    </td>
+  </tr>
+</table>
 
 ## Installation
 

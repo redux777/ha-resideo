@@ -25,6 +25,7 @@ from .coordinator import (
     ResideoDeviceData,
 )
 from .entity import ResideoAccessoryEntity, ResideoEntity
+from .hvac_status import is_backup_heat_active
 
 # Reads are pure push off the coordinator — no per-entity update work to limit.
 PARALLEL_UPDATES = 0
@@ -116,6 +117,15 @@ DEVICE_BINARY_SENSORS: tuple[ResideoBinarySensorEntityDescription, ...] = (
         device_class=BinarySensorDeviceClass.RUNNING, entity_category=DIAG,
         value_fn=lambda d: bool(d.thermostat.stages_on[3]) if len(d.thermostat.stages_on) > 3 else False,
         exists_fn=lambda d: len(d.thermostat.stages_on) > 3,
+    ),
+    ResideoBinarySensorEntityDescription(
+        key="backup_heat_active", translation_key="backup_heat_active",
+        device_class=BinarySensorDeviceClass.RUNNING, entity_category=DIAG,
+        value_fn=is_backup_heat_active,
+        exists_fn=lambda d: (
+            bool(d.thermostat.stages_on)
+            or "EmergencyHeat" in (d.configuration.system_switch_capabilities or [])
+        ),
     ),
     ResideoBinarySensorEntityDescription(
         key="adaptive_recovery_active", translation_key="adaptive_recovery_active",

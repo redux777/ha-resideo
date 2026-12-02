@@ -38,6 +38,7 @@ from .coordinator import (
     ResideoDeviceData,
 )
 from .entity import ResideoAccessoryEntity, ResideoEntity
+from .hvac_status import format_hvac_status_summary
 
 try:
     from homeassistant.const import UnitOfRatio
@@ -223,6 +224,10 @@ DEVICE_SENSORS: tuple[ResideoSensorEntityDescription, ...] = (
         key="current_stage", translation_key="current_stage", entity_category=DIAG,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda d: d.thermostat.current_stage,
+    ),
+    ResideoSensorEntityDescription(
+        key="hvac_status_summary", translation_key="hvac_status_summary",
+        value_fn=format_hvac_status_summary,
     ),
     # --- indoor air quality (qualitative, diagnostic) ---
     ResideoSensorEntityDescription(

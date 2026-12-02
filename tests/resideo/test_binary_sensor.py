@@ -30,3 +30,45 @@ async def test_online_sensor_reports_off_when_device_offline(
         hass.states.get(eid(hass, "sensor", f"{MAC}_indoor_temperature")).state
         == "unavailable"
     )
+
+
+async def test_backup_heat_active_binary_sensor(
+    hass: HomeAssistant, mock_config_entry, mock_api, device_shadow
+) -> None:
+    await setup_integration(hass, mock_config_entry, mock_api)
+    backup_eid = eid(hass, "binary_sensor", f"{MAC}_backup_heat_active")
+    assert hass.states.get(backup_eid).state == "off"
+
+    # Stage 3 on 2-cool/3-heat compressor heat pump turns backup heat ON
+    device_shadow["Reported"]["SystemSwitch"] = "Heat"
+    device_shadow["Reported"]["OperationStatus"]["Mode"] = "Heat"
+    device_shadow["Reported"]["HeatAndCoolDemand"] = {
+        "CurrentStage": 3,
+        "Demand": 100,
+        "Mode": "Heat",
+        "StagesOn": [True, True, True, False],
+    }
+    await mock_config_entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(backup_eid).state == "on"
+
+    # Emergency heat active turns backup heat ON even on stage 1
+    device_shadow["Reported"]["SystemSwitch"] = "EmergencyHeat"
+    device_shadow["Reported"]["HeatAndCoolDemand"]["CurrentStage"] = 1
+    device_shadow["Reported"]["HeatAndCoolDemand"]["StagesOn"] = [
+        True,
+        False,
+        False,
+        False,
+    ]
+    await mock_config_entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(backup_eid).state == "on"
+
+    # Idle turns backup heat OFF even if mode remains EmergencyHeat
+    device_shadow["Reported"]["OperationStatus"]["Mode"] = "EquipmentOff"
+    device_shadow["Reported"]["HeatAndCoolDemand"]["CurrentStage"] = 0
+    device_shadow["Reported"]["HeatAndCoolDemand"]["StagesOn"] = [False] * 4
+    await mock_config_entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(backup_eid).state == "off"

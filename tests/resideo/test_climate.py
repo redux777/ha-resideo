@@ -221,3 +221,101 @@ async def test_emergency_heat_reads_as_heat(
     # ... and the emergency-heat switch carries the distinction.
     switch_id = eid(hass, "switch", f"{MAC}_emergency_heat")
     assert hass.states.get(switch_id).state == "on"
+
+
+async def test_extra_state_attributes_and_related_entities(
+    hass: HomeAssistant, mock_config_entry, mock_api, device_shadow
+) -> None:
+    device_shadow["Reported"]["HumidifierSetpoint"] = 40
+    device_shadow["Reported"]["DehumidifierSetpoint"] = 60
+    device_shadow["Reported"]["DuctTemperature"] = {
+        "DischargeTemperature": 72.9,
+        "ReturnTemperature": 71.7,
+    }
+    await setup_integration(hass, mock_config_entry, mock_api)
+    climate_id = eid(hass, "climate", f"{MAC}_climate")
+    attrs = hass.states.get(climate_id).attributes
+
+    assert attrs["integration"] == "resideo"
+    assert attrs["running_mode"] == "Cooling"
+    assert attrs["hvac_status_summary"] == "Cooling · Stage 1/2 (68%) · Backup Heat Inactive"
+    assert attrs["current_stage"] == 1
+    assert attrs["heating_stages"] == 3
+    assert attrs["cooling_stages"] == 2
+    assert attrs["heating_system"] == "CompressorHeat"
+    assert attrs["backup_heat_active"] is False
+    assert attrs["emergency_heat_active"] is False
+    assert attrs["emergency_heat_supported"] is True
+    assert attrs["humidifier_setpoint"] == 40
+    assert attrs["dehumidifier_setpoint"] == 60
+    assert attrs["discharge_temperature"] == 72.9
+    assert attrs["return_temperature"] == 71.7
+    assert attrs["duct_temperature_delta"] == 1.2
+    assert attrs["co2"] == 425.0
+    assert attrs["tvoc"] == 5.0
+    assert attrs["co2_quality"] == "VeryGood"
+    assert attrs["voc_quality"] == "VeryGood"
+    assert attrs["humidity_quality"] == "Ideal"
+    assert attrs["priority_mode"] == "PickARoom"
+    assert attrs["schedule_enabled"] is False
+    assert attrs["schedule_period"] == "Away"
+    assert attrs["feels_like_enabled"] is True
+    assert attrs["adaptive_recovery_enabled"] is True
+    assert attrs["adaptive_recovery_active"] is False
+    assert attrs["air_filter_remaining_days"] == 0
+    assert attrs["air_filter_alert"] is False
+    assert attrs["has_fault"] is False
+    assert attrs["fault_count"] == 0
+
+    rooms = attrs["priority_rooms"]
+    assert len(rooms) == 2
+    assert rooms[0]["id"] == 0
+    assert rooms[0]["name"] == "Master Bedroom"
+    assert rooms[0]["temperature"] == 76.0
+    assert rooms[0]["switch_entity"] == eid(hass, "switch", f"{MAC}_room0_priority")
+    assert rooms[0]["temp_entity"] == eid(
+        hass, "sensor", f"{MAC}_thermostat_local_temperature"
+    )
+    assert rooms[0]["occupancy_entity"] == eid(hass, "binary_sensor", f"{MAC}_occupancy")
+    assert rooms[1]["id"] == 1
+    assert rooms[1]["name"] == "Guest Room"
+    assert rooms[1]["temperature"] == 74.0
+    assert rooms[1]["switch_entity"] == eid(
+        hass, "switch", f"{MAC}_room1_acc1_room_priority"
+    )
+    assert rooms[1]["temp_entity"] == eid(hass, "sensor", f"{MAC}_room1_acc1_temperature")
+    assert rooms[1]["occupancy_entity"] == eid(
+        hass, "binary_sensor", f"{MAC}_room1_acc1_occupancy"
+    )
+
+    related = attrs["related_entities"]
+    assert related["emergency_heat"] == eid(hass, "switch", f"{MAC}_emergency_heat")
+    assert related["humidifier_setpoint"] == eid(hass, "number", f"{MAC}_humidifier_setpoint")
+    assert related["dehumidifier_setpoint"] == eid(
+        hass, "number", f"{MAC}_dehumidifier_setpoint"
+    )
+    assert related["discharge_temperature"] == eid(
+        hass, "sensor", f"{MAC}_discharge_temperature"
+    )
+    assert related["return_temperature"] == eid(hass, "sensor", f"{MAC}_return_temperature")
+    assert related["duct_temperature_delta"] == eid(
+        hass, "sensor", f"{MAC}_duct_temperature_delta"
+    )
+    assert related["co2"] == eid(hass, "sensor", f"{MAC}_co2")
+    assert related["tvoc"] == eid(hass, "sensor", f"{MAC}_tvoc")
+    assert related["hvac_status_summary"] == eid(
+        hass, "sensor", f"{MAC}_hvac_status_summary"
+    )
+    assert related["backup_heat_active"] == eid(
+        hass, "binary_sensor", f"{MAC}_backup_heat_active"
+    )
+    assert related["priority_mode_select"] == eid(
+        hass, "select", f"{MAC}_priority_mode_select"
+    )
+    assert related["schedule"] == eid(hass, "switch", f"{MAC}_schedule")
+    assert related["feels_like"] == eid(hass, "switch", f"{MAC}_feels_like")
+    assert related["adaptive_recovery"] == eid(hass, "switch", f"{MAC}_adaptive_recovery")
+    assert related["air_filter_remaining"] == eid(
+        hass, "sensor", f"{MAC}_air_filter_remaining"
+    )
+    assert related["fault"] == eid(hass, "binary_sensor", f"{MAC}_fault")

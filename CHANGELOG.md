@@ -1,5 +1,41 @@
 # Changelog
 
+## [v0.5.0] - 2026-12-02
+
+### Added
+- **Bundled Augmented Thermostat Card & Default More-Info Flyout**: Automatically registers `/resideo/resideo-thermostat-card.js` as a Lovelace module (works out of the box with zero HACS or manual resource configuration) and provides:
+  - Auto-augmentation of native Home Assistant `<hui-thermostat-card>` dashboard cards and the default Thermostat **More Info** flyout (`<resideo-thermostat-extensions surface="more-info">` under a native **System & Telemetry** header).
+  - Standalone `custom:resideo-thermostat-card` plus visual Lovelace card editor (`<resideo-thermostat-card-editor>`).
+  - Inline **Customize** drawer (via top-right cog button on cards or `Customize` pill in the More Info flyout) with per-card toggles saved in `localStorage` across 8 toggleable sections:
+    1. **HVAC Status, Stages & Backup Heat** (`Heating` / `Cooling` / `Emergency Heat` / `Fan Running` / `Idle` + `S1`/`S2`/`AUX` stage pills, demand %, active hold pill, `Humidifying`/`Dehumidifying`, backup heat status, and conditional air filter / fault alert chips).
+    2. **Room Priority & Sensor Selection** (`Pick a Room` / `Follow Me` segmented control with expandable per-room temperature and occupancy chips).
+    3. **Schedule & Hold Control** (Schedule toggle switch, active schedule period + hold state, and 1-tap `Resume` button).
+    4. **Emergency Heat Toggle** (Quick aux/gas backup furnace override switch when supported).
+    5. **Comfort Options** (`Feels Like` and `Adaptive Recovery` compact toggles).
+    6. **Humidify & Dehumidify Setpoints** (`±` target steppers + live indoor RH quality badge).
+    7. **Duct Temperatures** (`Supply`, `Return`, and `ΔT` air-handler strip).
+    8. **Indoor Air Quality** (`CO₂` ppm and `VOC` index chips with quality badges).
+- **Rich HVAC Telemetry & Summary Entities**:
+  - Added `sensor` entity `hvac_status_summary` (human-readable running mode, active stage, demand, and backup heat summary) and `binary_sensor` entity `backup_heat_active`.
+  - Exposed comprehensive staging, IAQ, duct, humidity setpoint, priority room, and `related_entities` mapping in `ResideoClimate.extra_state_attributes` (with post-setup coordinator refresh so linked entity IDs populate immediately on startup).
+
+### Screenshots
+
+<table>
+  <tr>
+    <th align="center">Augmented Dashboard Card</th>
+    <th align="center">More-Info Flyout &amp; Customize Drawer</th>
+  </tr>
+  <tr>
+    <td align="center" valign="top">
+      <img src="docs/images/thermostat-card-augmented.png" width="380" alt="Augmented Resideo Thermostat dashboard card showing HVAC staging, room priority chips, schedule/emergency heat controls, humidity setpoints, duct temperatures, and indoor air quality" />
+    </td>
+    <td align="center" valign="top">
+      <img src="docs/images/thermostat-flyout-customize.png" width="380" alt="Home Assistant Thermostat More-Info flyout showing System &amp; Telemetry with the open Customize drawer" />
+    </td>
+  </tr>
+</table>
+
 ## [v0.4.4] - 2026-11-24
 
 ### Fixed

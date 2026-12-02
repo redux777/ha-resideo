@@ -27,6 +27,7 @@ from homeassistant.components.climate.const import FAN_AUTO, FAN_ON, PRESET_NONE
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .aioresideo.const import (
@@ -51,8 +52,10 @@ from .aioresideo.const import (
     SYSTEM_SWITCH_OFF,
 )
 from .aioresideo.exceptions import ResideoError
+from .const import DOMAIN
 from .coordinator import ResideoConfigEntry, ResideoDataUpdateCoordinator
 from .entity import OptimisticWriteMixin, ResideoEntity
+from .hvac_status import format_hvac_status_summary, is_backup_heat_active, running_mode
 
 # Writes are commands; serialize service calls per platform (reads are pure push).
 PARALLEL_UPDATES = 1
@@ -113,6 +116,39 @@ RESIDEO_TO_HA_FAN: dict[str, str] = {v: k for k, v in HA_TO_RESIDEO_FAN.items()}
 # device's reported Positions order (On, Auto, Circulate), for parity with the app.
 _FAN_MODE_ORDER = [FAN_AUTO, FAN_CIRCULATE, FAN_ON]
 
+_RELATED_ENTITIES: tuple[tuple[str, str], ...] = (
+    ("switch", "emergency_heat"),
+    ("number", "humidifier_setpoint"),
+    ("number", "dehumidifier_setpoint"),
+    ("binary_sensor", "humidifier_running"),
+    ("binary_sensor", "dehumidifier_running"),
+    ("binary_sensor", "backup_heat_active"),
+    ("sensor", "discharge_temperature"),
+    ("sensor", "return_temperature"),
+    ("sensor", "duct_temperature_delta"),
+    ("sensor", "co2"),
+    ("sensor", "tvoc"),
+    ("sensor", "co2_quality"),
+    ("sensor", "voc_quality"),
+    ("sensor", "humidity_quality"),
+    ("sensor", "hvac_status_summary"),
+    ("sensor", "equipment_status"),
+    ("sensor", "current_stage"),
+    ("sensor", "demand"),
+    ("sensor", "setpoint_status"),
+    ("select", "priority_mode_select"),
+    ("sensor", "selected_priority_rooms"),
+    ("switch", "schedule"),
+    ("sensor", "schedule_period"),
+    ("switch", "feels_like"),
+    ("switch", "adaptive_recovery"),
+    ("binary_sensor", "adaptive_recovery_active"),
+    ("sensor", "air_filter_remaining"),
+    ("binary_sensor", "air_filter"),
+    ("binary_sensor", "fault"),
+    ("sensor", "fault_count"),
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -142,6 +178,112 @@ class ResideoClimate(OptimisticWriteMixin, ResideoEntity, ClimateEntity):
     ) -> None:
         super().__init__(coordinator, mac)
         self._attr_unique_id = f"{mac}_climate"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose detailed HVAC staging, IAQ, duct, and humidity telemetry for cards."""
+        data = self._device_data
+        device = self.device
+        if data is None or device is None:
+            return {"integration": DOMAIN}
+        config = self.configuration
+        ta = data.rooms.thermostat_accessory if data.rooms else None
+        related: dict[str, str] = {}
+        registry = er.async_get(self.hass) if self.hass is not None else None
+
+        def _reg(domain: str, unique_suffix: str) -> str | None:
+            if registry is None:
+                return None
+            return registry.async_get_entity_id(
+                domain, DOMAIN, f"{self._mac}_{unique_suffix}"
+            )
+
+        for domain, key in _RELATED_ENTITIES:
+            if entity_id := _reg(domain, key):
+                related[key] = entity_id
+
+        priority_rooms: list[dict[str, Any]] = []
+        selected_ids = set(data.priority.selected_rooms if data.priority else [])
+        if data.rooms:
+            for room in data.rooms.rooms:
+                if room.id == 0:
+                    priority_rooms.append(
+                        {
+                            "id": 0,
+                            "name": room.name or "Thermostat",
+                            "selected": 0 in selected_ids,
+                            "temperature": room.avg_temperature,
+                            "switch_entity": _reg("switch", "room0_priority"),
+                            "temp_entity": _reg("sensor", "thermostat_local_temperature"),
+                            "occupancy_entity": _reg("binary_sensor", "occupancy"),
+                        }
+                    )
+                    break
+            for room, accessory in data.rooms.air_sensor_accessories():
+                prefix = f"room{room.id}_acc{accessory.accessory_id}"
+                priority_rooms.append(
+                    {
+                        "id": room.id,
+                        "name": room.name or f"Room {room.id}",
+                        "selected": room.id in selected_ids,
+                        "temperature": (
+                            accessory.indoor_temperature
+                            if accessory.indoor_temperature is not None
+                            else room.avg_temperature
+                        ),
+                        "switch_entity": _reg("switch", f"{prefix}_room_priority"),
+                        "temp_entity": _reg("sensor", f"{prefix}_temperature"),
+                        "occupancy_entity": _reg("binary_sensor", f"{prefix}_occupancy"),
+                    }
+                )
+
+        return {
+            "integration": DOMAIN,
+            "hvac_status_summary": format_hvac_status_summary(data),
+            "running_mode": running_mode(data),
+            "current_stage": device.current_stage or 0,
+            "heating_stages": config.heating_stages if config else None,
+            "cooling_stages": config.cooling_stages if config else None,
+            "heating_system": config.heating_system if config else None,
+            "stages_on": list(device.stages_on),
+            "demand": device.demand,
+            "backup_heat_active": is_backup_heat_active(data),
+            "emergency_heat_active": device.system_switch == SYSTEM_SWITCH_EMERGENCY_HEAT,
+            "emergency_heat_supported": (
+                SYSTEM_SWITCH_EMERGENCY_HEAT
+                in (config.system_switch_capabilities if config else [])
+            ),
+            "setpoint_status": device.setpoint_status,
+            "humidifier_setpoint": device.humidifier_setpoint,
+            "humidifier_running": device.humidifier_running,
+            "dehumidifier_setpoint": device.dehumidifier_setpoint,
+            "dehumidifier_running": device.dehumidifier_running,
+            "humidity_quality": device.humidity_quality,
+            "discharge_temperature": device.discharge_temperature,
+            "return_temperature": device.return_temperature,
+            "duct_temperature_delta": device.duct_temperature_delta,
+            "co2": ta.co2 if ta else None,
+            "co2_quality": device.co2_quality,
+            "tvoc": ta.tvoc if ta else None,
+            "voc_quality": device.voc_quality,
+            "air_quality": device.air_quality,
+            "priority_mode": (
+                data.priority.priority_type
+                if data.priority and data.priority.priority_type
+                else device.current_priority_type
+            ),
+            "priority_rooms": priority_rooms,
+            "schedule_enabled": device.schedule_enabled,
+            "schedule_period": device.schedule_period,
+            "feels_like_enabled": device.feels_like_enabled,
+            "adaptive_recovery_enabled": device.adaptive_recovery_enabled,
+            "adaptive_recovery_active": device.adaptive_recovery_active,
+            "air_filter_remaining_days": device.air_filter_remaining_days,
+            "air_filter_alert": device.air_filter_alert,
+            "has_fault": device.has_fault,
+            "fault_count": device.fault_count,
+            "related_entities": related,
+        }
 
     def _confirmed_values(self) -> dict[str, Any] | None:
         """Current device truth per optimistic facet (see ``OptimisticWriteMixin``)."""

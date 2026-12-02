@@ -84,3 +84,76 @@ async def test_diagnostic_sensors(hass: HomeAssistant, init_integration) -> None
     assert hass.states.get(eid(hass, "sensor", f"{MAC}_equipment_status")).state == "Cool"
     assert hass.states.get(eid(hass, "sensor", f"{MAC}_setpoint_status")).state == "PermanentHold"
     assert hass.states.get(eid(hass, "sensor", f"{MAC}_fault_count")).state == "0"
+    assert (
+        hass.states.get(eid(hass, "sensor", f"{MAC}_hvac_status_summary")).state
+        == "Cooling · Stage 1/2 (68%) · Backup Heat Inactive"
+    )
+
+
+async def test_hvac_status_summary_modes(
+    hass: HomeAssistant, mock_config_entry, mock_api, device_shadow
+) -> None:
+    # Compressor heat stage 2 (backup heat still inactive)
+    device_shadow["Reported"]["SystemSwitch"] = "Heat"
+    device_shadow["Reported"]["OperationStatus"]["Mode"] = "Heat"
+    device_shadow["Reported"]["HeatAndCoolDemand"] = {
+        "CurrentStage": 2,
+        "Demand": 75,
+        "Mode": "Heat",
+        "StagesOn": [True, True, False, False],
+    }
+    await setup_integration(hass, mock_config_entry, mock_api)
+    assert (
+        hass.states.get(eid(hass, "sensor", f"{MAC}_hvac_status_summary")).state
+        == "Heating · Stage 2/3 (75%) · Backup Heat Inactive"
+    )
+
+    # Aux stage 3 engaged -> Backup Heat Active
+    device_shadow["Reported"]["HeatAndCoolDemand"] = {
+        "CurrentStage": 3,
+        "Demand": 100,
+        "Mode": "Heat",
+        "StagesOn": [True, True, True, False],
+    }
+    entry = mock_config_entry
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert (
+        hass.states.get(eid(hass, "sensor", f"{MAC}_hvac_status_summary")).state
+        == "Heating · Stage 3/3 (100%) · Backup Heat Active"
+    )
+
+    # EmergencyHeat running
+    device_shadow["Reported"]["SystemSwitch"] = "EmergencyHeat"
+    device_shadow["Reported"]["HeatAndCoolDemand"] = {
+        "CurrentStage": 1,
+        "Demand": 100,
+        "Mode": "Heat",
+        "StagesOn": [True, False, False, False],
+    }
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert (
+        hass.states.get(eid(hass, "sensor", f"{MAC}_hvac_status_summary")).state
+        == "Emergency Heat · Stage 1/3 (100%) · Backup Heat Active"
+    )
+
+    # Idle
+    device_shadow["Reported"]["SystemSwitch"] = "Auto"
+    device_shadow["Reported"]["OperationStatus"] = {
+        "Mode": "EquipmentOff",
+        "FanRequest": False,
+        "CirculationFanRequest": False,
+    }
+    device_shadow["Reported"]["HeatAndCoolDemand"] = {
+        "CurrentStage": 0,
+        "Demand": 0,
+        "Mode": "Heat",
+        "StagesOn": [False, False, False, False],
+    }
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert (
+        hass.states.get(eid(hass, "sensor", f"{MAC}_hvac_status_summary")).state
+        == "Idle · Stage 0 · Backup Heat Inactive"
+    )
