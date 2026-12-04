@@ -117,6 +117,17 @@ RESIDEO_TO_HA_FAN: dict[str, str] = {v: k for k, v in HA_TO_RESIDEO_FAN.items()}
 _FAN_MODE_ORDER = [FAN_AUTO, FAN_CIRCULATE, FAN_ON]
 
 _RELATED_ENTITIES: tuple[tuple[str, str], ...] = (
+    ("sensor", "indoor_temperature"),
+    ("sensor", "thermostat_temperature_actual"),
+    ("sensor", "indoor_humidity"),
+    ("sensor", "heat_setpoint"),
+    ("sensor", "cool_setpoint"),
+    ("sensor", "air_quality"),
+    ("binary_sensor", "fan_running"),
+    ("binary_sensor", "stage_1_active"),
+    ("binary_sensor", "stage_2_active"),
+    ("binary_sensor", "stage_3_active"),
+    ("binary_sensor", "stage_4_active"),
     ("switch", "emergency_heat"),
     ("number", "humidifier_setpoint"),
     ("number", "dehumidifier_setpoint"),

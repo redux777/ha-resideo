@@ -17,7 +17,7 @@ _LOGGER = logging.getLogger(__name__)
 
 URL_BASE = "/resideo"
 CARD_FILENAME = "resideo-thermostat-card.js"
-CARD_VERSION = "0.5.0"
+CARD_VERSION = "0.5.1"
 CARD_PATH = f"{URL_BASE}/{CARD_FILENAME}"
 CARD_URL = f"{CARD_PATH}?v={CARD_VERSION}"
 
@@ -28,17 +28,16 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
         return
 
     store = hass.data.setdefault(DOMAIN, {})
-    if store.get("frontend_registered"):
-        return
-    store["frontend_registered"] = True
+    if not store.get("frontend_registered"):
+        store["frontend_registered"] = True
 
-    frontend_dir = str(pathlib.Path(__file__).parent)
-    try:
-        await hass.http.async_register_static_paths(
-            [StaticPathConfig(URL_BASE, frontend_dir, False)]
-        )
-    except RuntimeError:
-        _LOGGER.debug("Resideo static path %s is already registered", URL_BASE)
+        frontend_dir = str(pathlib.Path(__file__).parent)
+        try:
+            await hass.http.async_register_static_paths(
+                [StaticPathConfig(URL_BASE, frontend_dir, False)]
+            )
+        except RuntimeError:
+            _LOGGER.debug("Resideo static path %s is already registered", URL_BASE)
 
     async def _register_with_frontend_and_lovelace(
         _event: Event | None = None,

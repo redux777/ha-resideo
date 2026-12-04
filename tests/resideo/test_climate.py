@@ -289,6 +289,14 @@ async def test_extra_state_attributes_and_related_entities(
     )
 
     related = attrs["related_entities"]
+    assert related["indoor_temperature"] == eid(hass, "sensor", f"{MAC}_indoor_temperature")
+    assert related["indoor_humidity"] == eid(hass, "sensor", f"{MAC}_indoor_humidity")
+    assert related["heat_setpoint"] == eid(hass, "sensor", f"{MAC}_heat_setpoint")
+    assert related["cool_setpoint"] == eid(hass, "sensor", f"{MAC}_cool_setpoint")
+    assert related["air_quality"] == eid(hass, "sensor", f"{MAC}_air_quality")
+    assert related["fan_running"] == eid(hass, "binary_sensor", f"{MAC}_fan_running")
+    assert related["stage_1_active"] == eid(hass, "binary_sensor", f"{MAC}_stage_1_active")
+    assert related["stage_2_active"] == eid(hass, "binary_sensor", f"{MAC}_stage_2_active")
     assert related["emergency_heat"] == eid(hass, "switch", f"{MAC}_emergency_heat")
     assert related["humidifier_setpoint"] == eid(hass, "number", f"{MAC}_humidifier_setpoint")
     assert related["dehumidifier_setpoint"] == eid(

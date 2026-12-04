@@ -101,18 +101,23 @@ As of `v0.5.0`, the integration bundles `/resideo/resideo-thermostat-card.js` au
 - **HVAC status & staging**: Running mode (`Heating` / `Cooling` / `Emergency Heat` / `Fan Running` / `Idle`), demand %, `S1`/`S2`/`AUX` stage pills, active hold badge, backup heat state, and filter/fault alerts.
 - **Room priority & scheduling**: One-tap `Pick a Room` / `Follow Me` switcher, expandable room temperature/occupancy chips, Schedule toggle, 1-tap `Resume`, Emergency Heat toggle, and `Feels Like` / `Adaptive Recovery` switches.
 - **Humidity, duct & IAQ**: Humidify/Dehumidify setpoint steppers, Supply/Return/`ΔT` duct temps, and `CO₂` / `VOC` air quality readouts.
+- **Collapsible climate & runtime history graph**: Collapsed by default (`History & Runtime`), expanding on demand across `6h` / `24h` / `48h` windows with dual-axis indoor temp/humidity curves, HVAC stage (`Heat S1`/`S2`/`Aux`, `Cool S1`/`S2`, `Fan Only`) + humidifier/dehumidifier runtime swimlanes, CO₂/VOC air quality curves, and touch/hover crosshair scrubbing.
 
 <table>
   <tr>
     <th align="center">Augmented Dashboard Card</th>
+    <th align="center">Expanded History &amp; Runtime Graph</th>
     <th align="center">More-Info Flyout &amp; Customize Drawer</th>
   </tr>
   <tr>
     <td align="center" valign="top">
-      <img src="docs/images/thermostat-card-augmented.png" width="380" alt="Augmented Resideo Thermostat dashboard card" />
+      <img src="docs/images/thermostat-card-augmented.png" width="280" alt="Augmented Resideo Thermostat dashboard card" />
     </td>
     <td align="center" valign="top">
-      <img src="docs/images/thermostat-flyout-customize.png" width="380" alt="Thermostat More-Info flyout with Customize drawer" />
+      <img src="docs/images/thermostat-history-graph.png" width="280" alt="Expanded Resideo History &amp; Runtime graph showing temp/humidity, HVAC stage runtime swimlanes, and air quality" />
+    </td>
+    <td align="center" valign="top">
+      <img src="docs/images/thermostat-flyout-customize.png" width="280" alt="Thermostat More-Info flyout with Customize drawer" />
     </td>
   </tr>
 </table>

@@ -1,5 +1,36 @@
 # Changelog
 
+## [v0.5.1] - 2026-12-04
+
+### Added
+- **Collapsible Climate, Stage Runtime & Air Quality History Graph (`show_history_graph`)**:
+  - Added a toggleable **History & Runtime** section (`show_history_graph: true` in `SECTION_META` & `DEFAULT_SECTIONS`), **collapsed by default**, to both the augmented Thermostat dashboard card and the Thermostat **More Info** flyout (`<resideo-thermostat-extensions>`).
+  - Lazy-fetches Home Assistant recorder history (`/api/history/period`) on first expand with a 90-second per-entity/window cache and compact `6h` / `24h` / `48h` selector pills (once loaded, collapsing retains a quick runtime summary line in the header).
+  - **Indoor Temperature & Humidity**: Dual-axis monotone SVG curves for priority-averaged indoor temperature and indoor `% RH` paired with heat/cool setpoint step lines and corner min/max bounds.
+  - **HVAC Mode/Stage & Moisture Runtime Swimlanes**: Color-coded timeline bars and total duration badges for **HVAC** (`Heat S1`, `Heat S2`, `Aux Heat`, `Cool S1`, `Cool S2`, and `Fan Only` per-stage breakdowns), **Humidifier**, and **Dehumidifier** runtimes across aligned time ticks.
+  - **Indoor Air Quality Chart**: Dual-axis **CO₂** (`ppm`, with subtle `800`/`1200 ppm` threshold shading) and **VOC** index curves with overall air quality pill.
+  - **Touch & Hover Scrubbing**: Synchronized crosshair line across all three panels paired with a pinned scrub bar showing the exact timestamp, temperature, humidity, HVAC mode/stage, humidifier/dehumidifier activity, CO₂, and VOC at the cursor.
+- **Expanded `related_entities` Attributes (`climate.py`, `frontend/__init__.py`)**:
+  - Exposed `indoor_temperature`, `thermostat_temperature_actual`, `indoor_humidity`, `heat_setpoint`, `cool_setpoint`, `air_quality`, `fan_running`, and `stage_1_active`–`stage_4_active` in `ResideoClimate.extra_state_attributes["related_entities"]` for direct history/card discovery.
+  - Updated frontend registration (`CARD_VERSION = "0.5.1"`) so reloading the config entry or restarting Home Assistant refreshes the Lovelace module resource URL.
+
+### Screenshots
+
+<table>
+  <tr>
+    <th align="center">Expanded History &amp; Runtime Graph</th>
+    <th align="center">Collapsed by Default on Card</th>
+  </tr>
+  <tr>
+    <td align="center" valign="top">
+      <img src="docs/images/thermostat-history-graph.png" width="380" alt="Resideo Thermostat card showing the expanded History &amp; Runtime section with Indoor Temp/Humidity curve, HVAC Stage + Humidifier/Dehumidifier runtime swimlanes, CO2/VOC Air Quality chart, and synchronized scrub bar" />
+    </td>
+    <td align="center" valign="top">
+      <img src="docs/images/thermostat-card-augmented.png" width="380" alt="Augmented Resideo Thermostat dashboard card showing History &amp; Runtime collapsed by default at the bottom" />
+    </td>
+  </tr>
+</table>
+
 ## [v0.5.0] - 2026-12-02
 
 ### Added

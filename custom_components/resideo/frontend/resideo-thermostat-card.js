@@ -48,6 +48,11 @@
       label: "Indoor Air Quality (CO₂ & VOC)",
       desc: "Live CO₂ ppm, VOC index & quality badges",
     },
+    {
+      key: "show_history_graph",
+      label: "Climate & Runtime History",
+      desc: "Collapsible temp, humidity, HVAC stage runtime & IAQ timeline",
+    },
   ];
 
   const DEFAULT_SECTIONS = {
@@ -59,6 +64,7 @@
     show_humidity_controls: true,
     show_duct_temps: true,
     show_air_quality: true,
+    show_history_graph: true,
   };
 
   // Standard MDI cog SVG path (mirrors native .more-info ha-icon-button pattern)
@@ -175,6 +181,532 @@
         composed: true,
       })
     );
+  }
+
+  const HISTORY_RANGES = { "6h": 6, "24h": 24, "48h": 48 };
+  const HISTORY_BUCKET_COUNT = 120;
+  const HISTORY_CACHE_TTL_MS = 90000;
+  const CHART_WIDTH = 320;
+  const TEMP_CHART_HEIGHT = 116;
+  const IAQ_CHART_HEIGHT = 84;
+
+  const HVAC_MODE_META = {
+    heat_s1: { label: "Heat S1", shortLabel: "Heat S1", color: "#ff9800", group: "heat" },
+    heat_s2: { label: "Heat S2", shortLabel: "Heat S2", color: "#ff5722", group: "heat" },
+    heat_aux: { label: "Aux Heat", shortLabel: "Aux", color: "#f44336", group: "heat" },
+    cool_s1: { label: "Cool S1", shortLabel: "Cool S1", color: "#29b6f6", group: "cool" },
+    cool_s2: { label: "Cool S2", shortLabel: "Cool S2", color: "#0288d1", group: "cool" },
+    fan: { label: "Fan Only", shortLabel: "Fan", color: "#26a69a", group: "fan" },
+  };
+  const HVAC_STAGE_ORDER = ["heat_s1", "heat_s2", "heat_aux", "cool_s1", "cool_s2", "fan"];
+  const HVAC_MODE_PRIORITY = {
+    heat_aux: 6,
+    heat_s2: 5,
+    cool_s2: 5,
+    heat_s1: 4,
+    cool_s1: 4,
+    fan: 2,
+    idle: 0,
+  };
+
+  function formatDurationShort(ms) {
+    if (!Number.isFinite(ms) || ms < 5000) return "0m";
+    if (ms < 60000) return "<1m";
+    const totalMin = Math.round(ms / 60000);
+    const h = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    if (h === 0) return `${m}m`;
+    if (m === 0) return `${h}h`;
+    return `${h}h ${m}m`;
+  }
+
+  function formatChartTemp(val, unit = "°") {
+    if (val === null || val === undefined || !Number.isFinite(val)) return "--";
+    const rounded = Math.abs(val - Math.round(val)) < 0.05 ? Math.round(val) : Number(val.toFixed(1));
+    return `${rounded}${unit}`;
+  }
+
+  function formatTickLabel(tsMs, range, isEnd) {
+    if (isEnd) return "Now";
+    const d = new Date(tsMs);
+    const hours = d.getHours();
+    const mins = d.getMinutes();
+    const h12 = hours % 12 || 12;
+    const ampm = hours < 12 ? "a" : "p";
+    const timePart = mins === 0 || range !== "6h" ? `${h12}${ampm}` : `${h12}:${String(mins).padStart(2, "0")}${ampm}`;
+    if (range === "48h") {
+      const wd = d.toLocaleDateString(undefined, { weekday: "short" });
+      return `${wd} ${timePart}`;
+    }
+    return timePart;
+  }
+
+  function formatScrubTimestamp(tsMs) {
+    const d = new Date(tsMs);
+    const now = new Date();
+    const todayMid = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const dMid = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diffDays = Math.round((todayMid - dMid) / 86400000);
+    const dayPrefix =
+      diffDays === 0
+        ? "Today"
+        : diffDays === 1
+          ? "Yesterday"
+          : d.toLocaleDateString(undefined, { weekday: "short" });
+    const timeStr = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    return `${dayPrefix} ${timeStr}`;
+  }
+
+  function parseHistoryEvents(series) {
+    if (!Array.isArray(series) || series.length === 0) return [];
+    const out = [];
+    for (const pt of series) {
+      const ts = Date.parse(pt.last_changed || pt.last_updated || "");
+      if (!Number.isFinite(ts)) continue;
+      const raw = pt.state;
+      const valid = raw !== undefined && raw !== null && raw !== "unknown" && raw !== "unavailable" && raw !== "";
+      out.push({ ts, state: valid ? String(raw) : null });
+    }
+    out.sort((a, b) => a.ts - b.ts);
+    return out;
+  }
+
+  function sampleNumericBuckets(events, startMs, endMs, bucketCount, liveFallback = null) {
+    const stepMs = (endMs - startMs) / bucketCount;
+    const pts = [];
+    let rawMin = Infinity;
+    let rawMax = -Infinity;
+    let lastValid = null;
+
+    for (const ev of events) {
+      const n = ev.state !== null ? toNumber(ev.state) : null;
+      pts.push({ ts: ev.ts, val: n });
+      if (n !== null) {
+        if (n < rawMin) rawMin = n;
+        if (n > rawMax) rawMax = n;
+        if (ev.ts <= endMs) lastValid = n;
+      }
+    }
+
+    const liveNum = toNumber(liveFallback);
+    if (liveNum !== null) {
+      if (pts.length === 0) {
+        pts.push({ ts: startMs, val: liveNum });
+      }
+      if (liveNum < rawMin) rawMin = liveNum;
+      if (liveNum > rawMax) rawMax = liveNum;
+      lastValid = liveNum;
+    }
+
+    if (pts.length === 0 || rawMin === Infinity) {
+      return { values: new Array(bucketCount).fill(null), rawValues: new Array(bucketCount).fill(null), min: null, max: null, current: liveNum };
+    }
+
+    const intervals = [];
+    let pIdx = 0;
+    let curVal = null;
+    while (pIdx < pts.length && pts[pIdx].ts <= startMs + 50) {
+      curVal = pts[pIdx].val;
+      pIdx += 1;
+    }
+    let cursor = startMs;
+    while (pIdx < pts.length && pts[pIdx].ts < endMs) {
+      if (pts[pIdx].ts > cursor) {
+        intervals.push({ t0: cursor, t1: pts[pIdx].ts, val: curVal });
+      }
+      cursor = pts[pIdx].ts;
+      curVal = pts[pIdx].val;
+      pIdx += 1;
+    }
+    if (cursor < endMs) {
+      intervals.push({ t0: cursor, t1: endMs, val: curVal !== null ? curVal : liveNum });
+    }
+
+    const rawValues = new Array(bucketCount).fill(null);
+    let ivIdx = 0;
+    for (let b = 0; b < bucketCount; b += 1) {
+      const b0 = startMs + b * stepMs;
+      const b1 = b === bucketCount - 1 ? endMs : b0 + stepMs;
+      while (ivIdx < intervals.length && intervals[ivIdx].t1 <= b0) {
+        ivIdx += 1;
+      }
+      let weightedSum = 0;
+      let coveredMs = 0;
+      let j = ivIdx;
+      while (j < intervals.length && intervals[j].t0 < b1) {
+        const iv = intervals[j];
+        if (iv.val !== null) {
+          const overlap = Math.min(b1, iv.t1) - Math.max(b0, iv.t0);
+          if (overlap > 0) {
+            weightedSum += iv.val * overlap;
+            coveredMs += overlap;
+          }
+        }
+        if (iv.t1 <= b1) j += 1;
+        else break;
+      }
+      if (coveredMs > 0) {
+        rawValues[b] = weightedSum / coveredMs;
+      }
+    }
+
+    // Gentle 3-point binomial smoothing [0.22, 0.56, 0.22] without crossing gaps
+    const values = rawValues.map((v, i) => {
+      if (v === null) return null;
+      const prev = i > 0 ? rawValues[i - 1] : null;
+      const next = i < rawValues.length - 1 ? rawValues[i + 1] : null;
+      if (prev === null || next === null) return v;
+      return prev * 0.22 + v * 0.56 + next * 0.22;
+    });
+
+    return {
+      values,
+      rawValues,
+      min: rawMin,
+      max: rawMax,
+      current: liveNum !== null ? liveNum : lastValid,
+    };
+  }
+
+  function sampleStepBuckets(events, startMs, endMs, bucketCount, numeric = false, liveFallback = null) {
+    const out = new Array(bucketCount).fill(null);
+    const parsed = events.map((ev) => ({
+      ts: ev.ts,
+      val: numeric ? (ev.state !== null ? toNumber(ev.state) : null) : ev.state,
+    }));
+    const fb = numeric ? toNumber(liveFallback) : (liveFallback || null);
+    if (parsed.length === 0 && fb !== null) {
+      parsed.push({ ts: startMs, val: fb });
+    }
+    if (parsed.length === 0) return out;
+
+    const stepMs = (endMs - startMs) / bucketCount;
+    let pIdx = 0;
+    let curVal = parsed[0].ts <= startMs + 50 ? parsed[0].val : null;
+    while (pIdx < parsed.length && parsed[pIdx].ts <= startMs + 50) {
+      curVal = parsed[pIdx].val;
+      pIdx += 1;
+    }
+
+    for (let b = 0; b < bucketCount; b += 1) {
+      const mid = startMs + (b + 0.5) * stepMs;
+      while (pIdx < parsed.length && parsed[pIdx].ts <= mid) {
+        curVal = parsed[pIdx].val;
+        pIdx += 1;
+      }
+      out[b] = curVal;
+    }
+    return out;
+  }
+
+  function buildBinaryIntervals(events, startMs, endMs, bucketCount) {
+    const spanMs = Math.max(1, endMs - startMs);
+    const stepMs = spanMs / bucketCount;
+    const intervals = [];
+    let active = false;
+    let onStart = startMs;
+
+    for (let i = 0; i < events.length; i += 1) {
+      const ev = events[i];
+      const isOn = ev.state === "on";
+      if (ev.ts <= startMs + 50) {
+        active = isOn;
+        onStart = startMs;
+        continue;
+      }
+      if (ev.ts >= endMs) break;
+      if (isOn && !active) {
+        active = true;
+        onStart = Math.max(startMs, ev.ts);
+      } else if (!isOn && active) {
+        const end = Math.min(endMs, ev.ts);
+        if (end > onStart) {
+          intervals.push({ t0: onStart, t1: end });
+        }
+        active = false;
+      }
+    }
+    if (active && endMs > onStart) {
+      intervals.push({ t0: onStart, t1: endMs });
+    }
+
+    // Merge adjacent blocks separated by sub-second glitches (< 1500ms)
+    const merged = [];
+    for (const iv of intervals) {
+      const prev = merged[merged.length - 1];
+      if (prev && iv.t0 - prev.t1 < 1500) {
+        prev.t1 = Math.max(prev.t1, iv.t1);
+      } else {
+        merged.push({ ...iv });
+      }
+    }
+
+    let totalMs = 0;
+    const blocks = [];
+    const bucketActive = new Array(bucketCount).fill(false);
+
+    for (const iv of merged) {
+      totalMs += iv.t1 - iv.t0;
+      blocks.push({
+        xPct: ((iv.t0 - startMs) / spanMs) * 100,
+        wPct: ((iv.t1 - iv.t0) / spanMs) * 100,
+      });
+      const bStart = Math.max(0, Math.floor((iv.t0 - startMs) / stepMs));
+      const bEnd = Math.min(bucketCount - 1, Math.floor((iv.t1 - 1 - startMs) / stepMs));
+      for (let b = bStart; b <= bEnd; b += 1) {
+        bucketActive[b] = true;
+      }
+    }
+
+    return { totalMs, blocks, bucketActive };
+  }
+
+  function classifyHvacSnapshot(s) {
+    const eq = s.equipmentStatus;
+    let stageNum = toNumber(s.currentStage) ?? 0;
+    if (stageNum === 0) {
+      if (s.stage4 === "on") stageNum = 4;
+      else if (s.stage3 === "on") stageNum = 3;
+      else if (s.stage2 === "on") stageNum = 2;
+      else if (s.stage1 === "on") stageNum = 1;
+    }
+    const backup = s.backupHeatActive === "on";
+    const em = s.emergencyHeat === "on";
+    const fan = s.fanRunning === "on";
+
+    if (eq === "Heat" || eq === "EmergencyHeat") {
+      if (backup || em || eq === "EmergencyHeat") return "heat_aux";
+      if (stageNum >= 2) return "heat_s2";
+      return "heat_s1";
+    }
+    if (eq === "Cool") {
+      if (stageNum >= 2) return "cool_s2";
+      return "cool_s1";
+    }
+    if (fan) return "fan";
+    return "idle";
+  }
+
+  function buildHvacTimeline(byRole, startMs, endMs, bucketCount) {
+    const roles = [
+      "equipmentStatus",
+      "currentStage",
+      "backupHeatActive",
+      "emergencyHeat",
+      "fanRunning",
+      "stage1",
+      "stage2",
+      "stage3",
+      "stage4",
+    ];
+    const snap = {};
+    const timeline = [];
+
+    for (const role of roles) {
+      const evs = parseHistoryEvents(byRole[role]);
+      for (let i = 0; i < evs.length; i += 1) {
+        const ev = evs[i];
+        if (ev.ts <= startMs + 50 && i === 0) {
+          snap[role] = ev.state;
+        } else if (ev.ts <= startMs) {
+          snap[role] = ev.state;
+        } else if (ev.ts < endMs) {
+          timeline.push({ ts: ev.ts, role, state: ev.state });
+        }
+      }
+    }
+    timeline.sort((a, b) => a.ts - b.ts);
+
+    const rawSegments = [];
+    let cursor = startMs;
+    let i = 0;
+    while (i < timeline.length) {
+      const evTs = timeline[i].ts;
+      if (evTs > cursor) {
+        rawSegments.push({ t0: cursor, t1: evTs, mode: classifyHvacSnapshot(snap) });
+      }
+      while (i < timeline.length && timeline[i].ts === evTs) {
+        snap[timeline[i].role] = timeline[i].state;
+        i += 1;
+      }
+      cursor = evTs;
+    }
+    if (cursor < endMs) {
+      rawSegments.push({ t0: cursor, t1: endMs, mode: classifyHvacSnapshot(snap) });
+    }
+
+    // Coalesce split-event micro-glitches (< 2.5s) from asynchronous entity updates
+    const cleaned = [];
+    for (let idx = 0; idx < rawSegments.length; idx += 1) {
+      const seg = { ...rawSegments[idx] };
+      const dur = seg.t1 - seg.t0;
+      const next = rawSegments[idx + 1];
+      const prev = cleaned[cleaned.length - 1];
+      if (
+        dur < 2500 &&
+        next &&
+        next.mode !== "idle" &&
+        seg.mode !== "idle" &&
+        HVAC_MODE_META[seg.mode]?.group === HVAC_MODE_META[next.mode]?.group
+      ) {
+        seg.mode = next.mode;
+      } else if (
+        dur < 2500 &&
+        prev &&
+        prev.mode !== "idle" &&
+        seg.mode !== "idle" &&
+        HVAC_MODE_META[seg.mode]?.group === HVAC_MODE_META[prev.mode]?.group
+      ) {
+        seg.mode = prev.mode;
+      }
+
+      if (prev && prev.mode === seg.mode && Math.abs(prev.t1 - seg.t0) < 50) {
+        prev.t1 = seg.t1;
+      } else {
+        cleaned.push(seg);
+      }
+    }
+
+    const spanMs = Math.max(1, endMs - startMs);
+    const stepMs = spanMs / bucketCount;
+    const stageDurations = {};
+    for (const key of HVAC_STAGE_ORDER) stageDurations[key] = 0;
+    const blocks = [];
+    const bucketModes = new Array(bucketCount).fill("idle");
+    let totalHvacMs = 0;
+    let totalFanMs = 0;
+
+    for (const seg of cleaned) {
+      if (seg.mode === "idle") continue;
+      const dur = seg.t1 - seg.t0;
+      stageDurations[seg.mode] = (stageDurations[seg.mode] || 0) + dur;
+      if (seg.mode === "fan") {
+        totalFanMs += dur;
+      } else {
+        totalHvacMs += dur;
+      }
+      blocks.push({
+        mode: seg.mode,
+        xPct: ((seg.t0 - startMs) / spanMs) * 100,
+        wPct: ((seg.t1 - seg.t0) / spanMs) * 100,
+      });
+
+      const bStart = Math.max(0, Math.floor((seg.t0 - startMs) / stepMs));
+      const bEnd = Math.min(bucketCount - 1, Math.floor((seg.t1 - 1 - startMs) / stepMs));
+      const prio = HVAC_MODE_PRIORITY[seg.mode] || 0;
+      for (let b = bStart; b <= bEnd; b += 1) {
+        if (prio >= (HVAC_MODE_PRIORITY[bucketModes[b]] || 0)) {
+          bucketModes[b] = seg.mode;
+        }
+      }
+    }
+
+    return {
+      totalHvacMs,
+      totalFanMs,
+      stageDurations,
+      blocks,
+      bucketModes,
+    };
+  }
+
+  function buildMonotoneCurve(values, yMin, yMax, width, height, padTop = 8, padBot = 8) {
+    const n = values.length;
+    if (n === 0 || yMax <= yMin) return { linePath: "", areaPath: "", dots: [] };
+    const plotH = Math.max(1, height - padTop - padBot);
+    const mapX = (i) => (n === 1 ? width / 2 : (i / (n - 1)) * width);
+    const mapY = (v) => padTop + (1 - (v - yMin) / (yMax - yMin)) * plotH;
+
+    const runs = [];
+    let curRun = [];
+    for (let i = 0; i < n; i += 1) {
+      const v = values[i];
+      if (v === null || !Number.isFinite(v)) {
+        if (curRun.length > 0) {
+          runs.push(curRun);
+          curRun = [];
+        }
+      } else {
+        curRun.push({ x: mapX(i), y: mapY(v) });
+      }
+    }
+    if (curRun.length > 0) runs.push(curRun);
+
+    const lineSegs = [];
+    const areaSegs = [];
+    const dots = [];
+
+    for (const pts of runs) {
+      if (pts.length === 1) {
+        dots.push(pts[0]);
+        continue;
+      }
+      const len = pts.length;
+      const d = new Array(len - 1);
+      for (let k = 0; k < len - 1; k += 1) {
+        const dx = pts[k + 1].x - pts[k].x;
+        d[k] = dx > 0 ? (pts[k + 1].y - pts[k].y) / dx : 0;
+      }
+      const m = new Array(len);
+      m[0] = d[0];
+      m[len - 1] = d[len - 2];
+      for (let k = 1; k < len - 1; k += 1) {
+        if (d[k - 1] * d[k] <= 0) {
+          m[k] = 0;
+        } else {
+          m[k] = 2 / (1 / d[k - 1] + 1 / d[k]);
+        }
+      }
+
+      let seg = `M ${pts[0].x.toFixed(2)},${pts[0].y.toFixed(2)}`;
+      for (let k = 0; k < len - 1; k += 1) {
+        const p0 = pts[k];
+        const p1 = pts[k + 1];
+        const dx = (p1.x - p0.x) / 3;
+        const c1x = p0.x + dx;
+        const c1y = Math.max(padTop - 1, Math.min(height - padBot + 1, p0.y + m[k] * dx));
+        const c2x = p1.x - dx;
+        const c2y = Math.max(padTop - 1, Math.min(height - padBot + 1, p1.y - m[k + 1] * dx));
+        seg += ` C ${c1x.toFixed(2)},${c1y.toFixed(2)} ${c2x.toFixed(2)},${c2y.toFixed(2)} ${p1.x.toFixed(2)},${p1.y.toFixed(2)}`;
+      }
+      lineSegs.push(seg);
+      areaSegs.push(
+        `${seg} L ${pts[len - 1].x.toFixed(2)},${height.toFixed(2)} L ${pts[0].x.toFixed(2)},${height.toFixed(2)} Z`
+      );
+    }
+
+    return {
+      linePath: lineSegs.join(" "),
+      areaPath: areaSegs.join(" "),
+      dots,
+    };
+  }
+
+  function buildStepPath(values, yMin, yMax, width, height, padTop = 8, padBot = 8) {
+    const n = values.length;
+    if (n < 2 || yMax <= yMin) return "";
+    const plotH = Math.max(1, height - padTop - padBot);
+    const mapX = (i) => (i / (n - 1)) * width;
+    const mapY = (v) => padTop + (1 - (v - yMin) / (yMax - yMin)) * plotH;
+
+    let path = "";
+    let prevY = null;
+    for (let i = 0; i < n; i += 1) {
+      const v = values[i];
+      if (v === null || !Number.isFinite(v)) {
+        prevY = null;
+        continue;
+      }
+      const x = mapX(i).toFixed(2);
+      const y = mapY(v).toFixed(2);
+      if (prevY === null) {
+        path += `${path ? " " : ""}M ${x},${y}`;
+      } else {
+        path += ` H ${x} V ${y}`;
+      }
+      prevY = y;
+    }
+    return path;
   }
 
   const EXTENSIONS_STYLES = `
@@ -1024,6 +1556,353 @@
       color: var(--warning-color, #ff6d00);
       font-weight: 600;
     }
+
+    /* Section 6: Collapsible Climate & Runtime History */
+    .hist-tile {
+      padding: 0;
+    }
+    .hist-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-height: 48px;
+      padding: 6px 12px;
+      cursor: pointer;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      transition: background-color 0.15s ease;
+    }
+    .hist-hdr:hover {
+      background: color-mix(in srgb, var(--primary-text-color) 4%, transparent);
+    }
+    .hist-hdr-main {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: none;
+      border: none;
+      padding: 0;
+      min-height: 36px;
+      text-align: left;
+      font: inherit;
+      cursor: pointer;
+    }
+    .hist-hdr-text {
+      min-width: 0;
+      flex: 1;
+    }
+    .hist-hdr-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--primary-text-color);
+      line-height: 1.25;
+    }
+    .hist-hdr-sub {
+      font-size: 11px;
+      color: var(--secondary-text-color);
+      line-height: 1.25;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .hist-hdr-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: none;
+    }
+    .hist-range-seg {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 9px;
+      background: color-mix(in srgb, var(--primary-text-color) 6%, transparent);
+    }
+    .hist-range-btn {
+      min-height: 26px;
+      padding: 0 8px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--secondary-text-color);
+      font: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    .hist-range-btn[aria-pressed="true"] {
+      background: var(--primary-color, #03a9f4);
+      color: var(--text-primary-color, #ffffff);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    }
+    .hist-chev {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 50%;
+      background: transparent;
+      color: var(--secondary-text-color);
+      padding: 0;
+      cursor: pointer;
+      transition: transform 0.2s ease, color 0.15s ease;
+    }
+    .hist-chev ha-icon {
+      --mdc-icon-size: 18px;
+      display: flex;
+    }
+    .hist-chev[aria-expanded="true"] {
+      transform: rotate(180deg);
+      color: var(--primary-color, #03a9f4);
+    }
+    .hist-body {
+      position: relative;
+      border-top: 1px solid color-mix(in srgb, var(--divider-color, #888) 20%, transparent);
+      padding: 10px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .hist-body.loading .hist-scrub-zone {
+      opacity: 0.55;
+      transition: opacity 0.2s ease;
+    }
+    .hist-progress {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      overflow: hidden;
+      background: color-mix(in srgb, var(--primary-color, #03a9f4) 15%, transparent);
+    }
+    .hist-progress-bar {
+      width: 38%;
+      height: 100%;
+      background: var(--primary-color, #03a9f4);
+      animation: resideo-hist-progress 1.15s infinite ease-in-out;
+    }
+    @keyframes resideo-hist-progress {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(300%); }
+    }
+    .hist-scrub-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+      min-height: 22px;
+      padding: 3px 8px;
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--primary-text-color) 4%, transparent);
+      font-size: 11px;
+      color: var(--secondary-text-color);
+    }
+    .hist-scrub-bar[data-scrubbing="true"] {
+      background: color-mix(in srgb, var(--primary-color, #03a9f4) 10%, transparent);
+    }
+    .hist-scrub-time {
+      font-weight: 600;
+      color: var(--secondary-text-color);
+      white-space: nowrap;
+    }
+    .hist-scrub-bar[data-scrubbing="true"] .hist-scrub-time {
+      color: var(--primary-color, #03a9f4);
+    }
+    .hist-scrub-vals {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-weight: 600;
+      color: var(--primary-text-color);
+    }
+    .hist-scrub-zone {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      touch-action: pan-y;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .hist-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .hist-legend {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 11px;
+    }
+    .hist-legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
+    .hist-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex: none;
+    }
+    .hist-val-main {
+      font-weight: 700;
+      color: var(--primary-text-color);
+    }
+    .hist-val-sub {
+      color: var(--secondary-text-color);
+      font-weight: 500;
+    }
+    .hist-plot {
+      position: relative;
+      width: 100%;
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--primary-text-color) 3%, transparent);
+      border: 1px solid color-mix(in srgb, var(--divider-color, #888) 18%, transparent);
+      overflow: hidden;
+    }
+    .hist-plot.temp {
+      height: 116px;
+    }
+    .hist-plot.iaq {
+      height: 84px;
+    }
+    .hist-plot svg,
+    .hist-track svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .hist-axis-lbl {
+      position: absolute;
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1;
+      color: var(--secondary-text-color);
+      opacity: 0.78;
+      pointer-events: none;
+      padding: 3px 5px;
+    }
+    .hist-axis-lbl.tl { top: 1px; left: 1px; }
+    .hist-axis-lbl.bl { bottom: 1px; left: 1px; }
+    .hist-axis-lbl.tr { top: 1px; right: 1px; text-align: right; }
+    .hist-axis-lbl.br { bottom: 1px; right: 1px; text-align: right; }
+    .hist-crosshair {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 0;
+      border-left: 1px dashed color-mix(in srgb, var(--primary-text-color) 55%, transparent);
+      pointer-events: none;
+      display: none;
+      z-index: 2;
+    }
+    .hist-lanes {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .hist-lane {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .hist-lane-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11px;
+    }
+    .hist-lane-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      color: var(--secondary-text-color);
+    }
+    .hist-lane-total {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 7px;
+      border-radius: 999px;
+      color: var(--primary-text-color);
+      background: color-mix(in srgb, var(--primary-text-color) 6%, transparent);
+    }
+    .hist-lane-total.hum {
+      color: #0097a7;
+      background: color-mix(in srgb, #00bcd4 14%, transparent);
+    }
+    .hist-lane-total.dehum {
+      color: #7e57c2;
+      background: color-mix(in srgb, #7e57c2 14%, transparent);
+    }
+    .hist-lane-total.muted {
+      color: var(--secondary-text-color);
+      font-weight: 600;
+    }
+    .hist-stage-pills {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 7px;
+      font-size: 10px;
+      color: var(--secondary-text-color);
+    }
+    .hist-stage-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-weight: 600;
+    }
+    .hist-track {
+      position: relative;
+      width: 100%;
+      border-radius: 4px;
+      overflow: hidden;
+      background: color-mix(in srgb, var(--primary-text-color) 6%, transparent);
+    }
+    .hist-track.hvac {
+      height: 14px;
+    }
+    .hist-track.moisture {
+      height: 8px;
+    }
+    .hist-xaxis {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10px;
+      color: var(--secondary-text-color);
+      padding-top: 1px;
+    }
+    .hist-empty {
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--secondary-text-color);
+      text-align: center;
+      padding: 8px 4px;
+    }
   `;
 
   class ResideoThermostatExtensions extends HTMLElement {
@@ -1032,6 +1911,16 @@
       this.attachShadow({ mode: "open" });
       this._customizeOpen = false;
       this._roomsExpanded = false;
+      this._historyExpanded = false;
+      this._historyRange = "24h";
+      this._historyLoading = false;
+      this._historyError = null;
+      this._historyCache = {};
+      this._historyData = null;
+      this._scrubX = null;
+      this._touchStart = null;
+      this._scrubIdleTimer = null;
+      this._lastModel = null;
       this._pending = {};
       this._pendingTimers = {};
       this._lastSig = null;
@@ -1043,6 +1932,16 @@
       };
 
       this.shadowRoot.addEventListener("click", (e) => this._handleClick(e));
+      this.shadowRoot.addEventListener("pointerdown", (e) => this._handlePointerDown(e));
+      this.shadowRoot.addEventListener("pointermove", (e) => this._handlePointerMove(e));
+      this.shadowRoot.addEventListener("pointerup", (e) => this._handlePointerUp(e));
+      this.shadowRoot.addEventListener("pointercancel", () => this._cancelTouch());
+      this.shadowRoot.addEventListener("pointerleave", (e) => {
+        if (e.pointerType === "mouse" && this._scrubX !== null) {
+          this._scrubX = null;
+          this._applyScrubDom();
+        }
+      });
     }
 
     connectedCallback() {
@@ -1056,6 +1955,14 @@
         clearTimeout(this._pendingTimers[id]);
       }
       this._pendingTimers = {};
+      if (this._scrubIdleTimer) {
+        clearTimeout(this._scrubIdleTimer);
+        this._scrubIdleTimer = null;
+      }
+      if (this.getAttribute("surface") === "more-info") {
+        this._historyExpanded = false;
+        this._scrubX = null;
+      }
     }
 
     set hass(hass) {
@@ -1070,6 +1977,10 @@
     set entityId(val) {
       if (this._entityId !== val) {
         this._entityId = val;
+        this._historyExpanded = false;
+        this._historyData = null;
+        this._historyError = null;
+        this._scrubX = null;
         this._render(true);
       }
     }
@@ -1230,10 +2141,415 @@
           entity_id: numId,
           value: nextVal,
         });
+      } else if (action === "toggle-history") {
+        e.stopPropagation();
+        this._historyExpanded = !this._historyExpanded;
+        if (!this._historyExpanded) {
+          this._scrubX = null;
+        } else if (this._lastModel) {
+          this._ensureHistoryData(this._lastModel);
+        }
+        this._render(true);
+      } else if (action === "set-history-range") {
+        e.stopPropagation();
+        const range = target.dataset.range;
+        if (!range || !HISTORY_RANGES[range]) return;
+        this._historyRange = range;
+        this._scrubX = null;
+        if (this._lastModel) {
+          this._ensureHistoryData(this._lastModel);
+        }
+        this._render(true);
       } else if (action === "more-info") {
         e.stopPropagation();
         fireMoreInfo(this, target.dataset.entity);
       }
+    }
+
+    _handlePointerDown(e) {
+      const zone = e.target?.closest?.(".hist-scrub-zone");
+      if (!zone || !this._historyData) return;
+      if (e.pointerType === "mouse") {
+        const rect = zone.getBoundingClientRect();
+        this._scrubX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+        this._applyScrubDom();
+        return;
+      }
+      if (this._scrubIdleTimer) {
+        clearTimeout(this._scrubIdleTimer);
+        this._scrubIdleTimer = null;
+      }
+      this._touchStart = {
+        x: e.clientX,
+        y: e.clientY,
+        pointerId: e.pointerId,
+        scrubbing: false,
+      };
+    }
+
+    _handlePointerMove(e) {
+      const zone = e.target?.closest?.(".hist-scrub-zone") || this.shadowRoot.querySelector(".hist-scrub-zone");
+      if (!zone || !this._historyData) return;
+      const rect = zone.getBoundingClientRect();
+      const xNorm = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      if (e.pointerType === "mouse") {
+        this._scrubX = xNorm;
+        this._applyScrubDom();
+        return;
+      }
+      if (!this._touchStart || this._touchStart.pointerId !== e.pointerId) return;
+      const dx = Math.abs(e.clientX - this._touchStart.x);
+      const dy = Math.abs(e.clientY - this._touchStart.y);
+      if (!this._touchStart.scrubbing) {
+        if (dy > 8 && dy > dx) {
+          this._touchStart = null;
+          return;
+        }
+        if (dx >= 6) {
+          this._touchStart.scrubbing = true;
+          try {
+            zone.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore capture errors on shadow targets
+          }
+        }
+      }
+      if (this._touchStart.scrubbing) {
+        this._scrubX = xNorm;
+        this._applyScrubDom();
+      }
+    }
+
+    _handlePointerUp(e) {
+      if (e.pointerType === "mouse") return;
+      if (!this._touchStart || this._touchStart.pointerId !== e.pointerId) return;
+      const zone = this.shadowRoot.querySelector(".hist-scrub-zone");
+      if (zone && this._historyData) {
+        const rect = zone.getBoundingClientRect();
+        const xNorm = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+        if (!this._touchStart.scrubbing) {
+          const dx = Math.abs(e.clientX - this._touchStart.x);
+          const dy = Math.abs(e.clientY - this._touchStart.y);
+          if (dx < 8 && dy < 8) {
+            if (this._scrubX !== null && Math.abs(this._scrubX - xNorm) < 0.06) {
+              this._scrubX = null;
+            } else {
+              this._scrubX = xNorm;
+            }
+          }
+        }
+        this._applyScrubDom();
+        if (this._scrubX !== null) {
+          this._scheduleScrubClear();
+        }
+      }
+      this._touchStart = null;
+    }
+
+    _cancelTouch() {
+      this._touchStart = null;
+    }
+
+    _scheduleScrubClear() {
+      if (this._scrubIdleTimer) clearTimeout(this._scrubIdleTimer);
+      this._scrubIdleTimer = setTimeout(() => {
+        this._scrubIdleTimer = null;
+        this._scrubX = null;
+        this._applyScrubDom();
+      }, 3200);
+    }
+
+    _applyScrubDom() {
+      const bar = this.shadowRoot.querySelector(".hist-scrub-bar");
+      const timeEl = bar?.querySelector(".hist-scrub-time");
+      const valsEl = bar?.querySelector(".hist-scrub-vals");
+      const lines = this.shadowRoot.querySelectorAll(".hist-crosshair");
+      const data = this._historyData;
+      const model = this._lastModel;
+      if (!bar || !timeEl || !valsEl || !data || !model) return;
+
+      if (this._scrubX === null) {
+        bar.setAttribute("data-scrubbing", "false");
+        timeEl.textContent = `Last ${data.range}`;
+        valsEl.innerHTML = this._buildIdleScrubSummary(data, model);
+        lines.forEach((el) => {
+          el.style.display = "none";
+        });
+        return;
+      }
+
+      const idx = Math.max(
+        0,
+        Math.min(data.bucketCount - 1, Math.round(this._scrubX * (data.bucketCount - 1)))
+      );
+      const pct = `${(this._scrubX * 100).toFixed(3)}%`;
+      bar.setAttribute("data-scrubbing", "true");
+      timeEl.textContent = formatScrubTimestamp(data.bucketTimes[idx]);
+      valsEl.innerHTML = this._buildCursorScrubSummary(data, model, idx);
+      lines.forEach((el) => {
+        el.style.display = "block";
+        el.style.left = pct;
+      });
+    }
+
+    _resolveHistoryEntities(model) {
+      const rel = model?.related || {};
+      const states = this._hass?.states || {};
+      const prefixes = new Set();
+      if (this._entityId?.includes(".")) {
+        const base = this._entityId.split(".")[1];
+        prefixes.add(base);
+        if (base.endsWith("_kitche")) {
+          prefixes.add(`${base}n`);
+        }
+      }
+      for (const relId of [rel.equipment_status, rel.hvac_status_summary, rel.indoor_temperature]) {
+        if (relId && relId.includes(".")) {
+          const obj = relId.split(".")[1];
+          for (const suf of ["_equipment_status", "_hvac_status", "_indoor_temperature"]) {
+            if (obj.endsWith(suf)) prefixes.add(obj.slice(0, -suf.length));
+          }
+        }
+      }
+
+      const findEntity = (relKey, domain, ...suffixes) => {
+        if (rel[relKey] && rel[relKey] in states) return rel[relKey];
+        if (rel[relKey]) return rel[relKey];
+        for (const pfx of prefixes) {
+          for (const suf of suffixes) {
+            const candidate = `${domain}.${pfx}_${suf}`;
+            if (candidate in states) return candidate;
+          }
+        }
+        return null;
+      };
+
+      return {
+        indoorTemp: findEntity("indoor_temperature", "sensor", "indoor_temperature"),
+        indoorHum: findEntity("indoor_humidity", "sensor", "indoor_humidity"),
+        heatSetpoint: findEntity("heat_setpoint", "sensor", "heat_setpoint"),
+        coolSetpoint: findEntity("cool_setpoint", "sensor", "cool_setpoint"),
+        equipmentStatus: findEntity("equipment_status", "sensor", "equipment_status"),
+        currentStage: findEntity("current_stage", "sensor", "current_stage"),
+        backupHeatActive: findEntity("backup_heat_active", "binary_sensor", "backup_heat_active"),
+        emergencyHeat: findEntity("emergency_heat", "switch", "emergency_heat"),
+        fanRunning: findEntity("fan_running", "binary_sensor", "fan"),
+        stage1: findEntity("stage_1_active", "binary_sensor", "stage_1_running"),
+        stage2: findEntity("stage_2_active", "binary_sensor", "stage_2_running"),
+        stage3: findEntity("stage_3_active", "binary_sensor", "stage_3_running"),
+        stage4: findEntity("stage_4_active", "binary_sensor", "stage_4_running"),
+        humidRunning: findEntity("humidifier_running", "binary_sensor", "humidifier"),
+        dehumRunning: findEntity("dehumidifier_running", "binary_sensor", "dehumidifier"),
+        co2: findEntity("co2", "sensor", "carbon_dioxide"),
+        tvoc: findEntity("tvoc", "sensor", "voc"),
+        airQuality: findEntity("air_quality", "sensor", "air_quality"),
+      };
+    }
+
+    async _ensureHistoryData(model, force = false) {
+      if (!this._hass || !this._entityId) return;
+      const range = this._historyRange || "24h";
+      const cacheKey = `${this._entityId}:${range}`;
+      const cached = this._historyCache[cacheKey];
+      if (!force && cached && Date.now() - cached.fetchedAt < HISTORY_CACHE_TTL_MS) {
+        if (this._historyData !== cached.data) {
+          this._historyData = cached.data;
+          this._historyError = null;
+          this._render(true);
+        }
+        return;
+      }
+
+      const entityMap = this._resolveHistoryEntities(model);
+      const entityIds = [...new Set(Object.values(entityMap).filter(Boolean))];
+      if (entityIds.length === 0) return;
+
+      const reqId = `${cacheKey}:${Date.now()}`;
+      this._activeHistReq = reqId;
+      this._historyLoading = true;
+      this._historyError = null;
+      this._render(true);
+
+      const hours = HISTORY_RANGES[range] || 24;
+      const endMs = Date.now();
+      const startMs = endMs - hours * 3600 * 1000;
+      const startIso = new Date(startMs).toISOString();
+      const endIso = new Date(endMs).toISOString();
+      const query =
+        `history/period/${encodeURIComponent(startIso)}` +
+        `?filter_entity_id=${encodeURIComponent(entityIds.join(","))}` +
+        `&end_time=${encodeURIComponent(endIso)}` +
+        `&minimal_response&no_attributes`;
+
+      try {
+        const raw = await this._hass.callApi("GET", query);
+        if (this._activeHistReq !== reqId) return;
+        const parsed = this._buildHistoryModel(raw, entityMap, model, range, startMs, endMs);
+        this._historyCache[cacheKey] = { fetchedAt: Date.now(), data: parsed };
+        this._historyData = parsed;
+        this._historyError = null;
+      } catch (err) {
+        if (this._activeHistReq !== reqId) return;
+        this._historyError = err?.message || "Failed to load history";
+      } finally {
+        if (this._activeHistReq === reqId) {
+          this._historyLoading = false;
+          this._render(true);
+        }
+      }
+    }
+
+    _buildHistoryModel(rawList, entityMap, model, range, startMs, endMs) {
+      const byEntity = {};
+      if (Array.isArray(rawList)) {
+        for (const series of rawList) {
+          if (Array.isArray(series) && series.length > 0 && series[0]?.entity_id) {
+            byEntity[series[0].entity_id] = series;
+          }
+        }
+      }
+
+      const byRole = {};
+      for (const [role, eid] of Object.entries(entityMap)) {
+        byRole[role] = eid && byEntity[eid] ? byEntity[eid] : [];
+      }
+
+      const N = HISTORY_BUCKET_COUNT;
+      const stepMs = (endMs - startMs) / N;
+      const bucketTimes = new Array(N);
+      for (let b = 0; b < N; b += 1) {
+        bucketTimes[b] = startMs + (b + 0.5) * stepMs;
+      }
+
+      const temp = sampleNumericBuckets(
+        parseHistoryEvents(byRole.indoorTemp),
+        startMs,
+        endMs,
+        N,
+        model.currentTemp
+      );
+      const hum = sampleNumericBuckets(
+        parseHistoryEvents(byRole.indoorHum),
+        startMs,
+        endMs,
+        N,
+        model.currentHumidity
+      );
+      const heatSetpoint = sampleStepBuckets(
+        parseHistoryEvents(byRole.heatSetpoint),
+        startMs,
+        endMs,
+        N,
+        true,
+        model.heatSetpoint
+      );
+      const coolSetpoint = sampleStepBuckets(
+        parseHistoryEvents(byRole.coolSetpoint),
+        startMs,
+        endMs,
+        N,
+        true,
+        model.coolSetpoint
+      );
+
+      const hvac = buildHvacTimeline(byRole, startMs, endMs, N);
+      const humid = entityMap.humidRunning
+        ? buildBinaryIntervals(parseHistoryEvents(byRole.humidRunning), startMs, endMs, N)
+        : null;
+      const dehum = entityMap.dehumRunning
+        ? buildBinaryIntervals(parseHistoryEvents(byRole.dehumRunning), startMs, endMs, N)
+        : null;
+
+      const co2 = entityMap.co2
+        ? sampleNumericBuckets(parseHistoryEvents(byRole.co2), startMs, endMs, N, model.co2)
+        : null;
+      const voc = entityMap.tvoc
+        ? sampleNumericBuckets(parseHistoryEvents(byRole.tvoc), startMs, endMs, N, model.voc)
+        : null;
+      const airQualityBuckets = entityMap.airQuality
+        ? sampleStepBuckets(
+            parseHistoryEvents(byRole.airQuality),
+            startMs,
+            endMs,
+            N,
+            false,
+            model.airQuality
+          )
+        : null;
+
+      const hasAnyHistory =
+        Boolean(temp.values.some((v) => v !== null)) ||
+        Boolean(hum.values.some((v) => v !== null)) ||
+        hvac.blocks.length > 0 ||
+        Boolean(co2?.values.some((v) => v !== null)) ||
+        Boolean(voc?.values.some((v) => v !== null));
+
+      return {
+        range,
+        startMs,
+        endMs,
+        bucketCount: N,
+        bucketTimes,
+        hasAnyHistory,
+        temp,
+        hum,
+        heatSetpoint,
+        coolSetpoint,
+        hvac,
+        humid,
+        dehum,
+        co2,
+        voc,
+        airQualityBuckets,
+      };
+    }
+
+    _buildIdleScrubSummary(data, model) {
+      const bits = [];
+      const curT = model.currentTemp ?? data.temp.current;
+      if (curT !== null && curT !== undefined) bits.push(escapeHtml(formatChartTemp(curT, model.tempUnit)));
+      const curH = model.currentHumidity ?? data.hum.current;
+      if (curH !== null && curH !== undefined) bits.push(`${Math.round(curH)}%`);
+      bits.push(escapeHtml(model.runningMode || "Idle"));
+      const curC = model.co2 ?? data.co2?.current;
+      if (curC !== null && curC !== undefined) bits.push(`${Math.round(curC)} ppm`);
+      const curV = model.voc ?? data.voc?.current;
+      if (curV !== null && curV !== undefined) bits.push(`VOC ${Math.round(curV)}`);
+      return bits.join(" · ");
+    }
+
+    _buildCursorScrubSummary(data, model, idx) {
+      const bits = [];
+      const tVal = data.temp.rawValues[idx] ?? data.temp.values[idx];
+      if (tVal !== null && tVal !== undefined) {
+        bits.push(`<span style="color:#ff9800">${escapeHtml(formatChartTemp(tVal, model.tempUnit))}</span>`);
+      }
+      const hVal = data.hum.rawValues[idx] ?? data.hum.values[idx];
+      if (hVal !== null && hVal !== undefined) {
+        bits.push(`<span style="color:#00bcd4">${Math.round(hVal)}%</span>`);
+      }
+      const modeKey = data.hvac.bucketModes[idx] || "idle";
+      if (modeKey !== "idle" && HVAC_MODE_META[modeKey]) {
+        const meta = HVAC_MODE_META[modeKey];
+        bits.push(`<span style="color:${meta.color}">${escapeHtml(meta.label)}</span>`);
+      } else {
+        bits.push(`<span>Idle</span>`);
+      }
+      if (data.humid?.bucketActive[idx]) {
+        bits.push(`<span style="color:#00bcd4">Hum</span>`);
+      }
+      if (data.dehum?.bucketActive[idx]) {
+        bits.push(`<span style="color:#7e57c2">Dehum</span>`);
+      }
+      const cVal = data.co2 ? data.co2.rawValues[idx] ?? data.co2.values[idx] : null;
+      if (cVal !== null && cVal !== undefined) {
+        bits.push(`<span style="color:#43a047">${Math.round(cVal)} ppm</span>`);
+      }
+      const vVal = data.voc ? data.voc.rawValues[idx] ?? data.voc.values[idx] : null;
+      if (vVal !== null && vVal !== undefined) {
+        bits.push(`<span style="color:#ab47bc">VOC ${Math.round(vVal)}</span>`);
+      }
+      return bits.join(" · ");
     }
 
     _collectModel() {
@@ -1405,14 +2721,39 @@
         attrs.temperature_unit ||
         "°F";
 
+      const currentTemp = this._readNum(
+        related.indoor_temperature,
+        attrs.current_temperature
+      );
+      const heatSetpoint = this._readNum(
+        related.heat_setpoint,
+        st.state === "heat_cool"
+          ? attrs.target_temp_low
+          : st.state === "heat"
+            ? attrs.temperature
+            : null
+      );
+      const coolSetpoint = this._readNum(
+        related.cool_setpoint,
+        st.state === "heat_cool"
+          ? attrs.target_temp_high
+          : st.state === "cool"
+            ? attrs.temperature
+            : null
+      );
+
       const co2 = this._readNum(related.co2, attrs.co2);
       const voc = this._readNum(related.tvoc, attrs.tvoc);
       const co2Quality = this._readState(related.co2_quality, attrs.co2_quality);
       const vocQuality = this._readState(related.voc_quality, attrs.voc_quality);
+      const airQuality = this._readState(related.air_quality, attrs.air_quality);
 
       return {
         state: st.state,
+        currentTemp,
         currentHumidity: toNumber(attrs.current_humidity),
+        heatSetpoint,
+        coolSetpoint,
         prefs,
         related,
         runningMode,
@@ -1466,6 +2807,7 @@
         voc,
         co2Quality,
         vocQuality,
+        airQuality,
       };
     }
 
@@ -1475,7 +2817,15 @@
         surface: this.getAttribute("surface") || "",
         open: this._customizeOpen,
         roomsExpanded: this._roomsExpanded,
+        histExp: this._historyExpanded,
+        histRange: this._historyRange,
+        histLoad: this._historyLoading,
+        histErr: this._historyError,
+        histEnd: this._historyData?.endMs || null,
         state: model.state,
+        ct: model.currentTemp,
+        hs: model.heatSetpoint,
+        cs: model.coolSetpoint,
         prefs: model.prefs,
         runningMode: model.runningMode,
         stage: model.currentStage,
@@ -1508,12 +2858,28 @@
         voc: model.voc,
         co2q: model.co2Quality,
         vocq: model.vocQuality,
+        aq: model.airQuality,
       });
     }
 
     _render(force) {
       if (!this._hass || !this._entityId) return;
       const model = this._collectModel();
+      this._lastModel = model;
+
+      if (
+        this._historyExpanded &&
+        !this._historyLoading &&
+        !this._historyError &&
+        model?.prefs?.show_history_graph
+      ) {
+        const cacheKey = `${this._entityId}:${this._historyRange || "24h"}`;
+        const cached = this._historyCache[cacheKey];
+        if (!cached || Date.now() - cached.fetchedAt > 120000) {
+          this._ensureHistoryData(model);
+        }
+      }
+
       const sig = this._signature(model);
       if (!force && sig === this._lastSig) return;
       this._lastSig = sig;
@@ -1583,6 +2949,9 @@
       ) {
         parts.push(this._renderAirQuality(model));
       }
+      if (model.prefs.show_history_graph) {
+        parts.push(this._renderHistoryGraph(model));
+      }
 
       const isEmpty = parts.length === 0;
       this.shadowRoot.innerHTML = `
@@ -1591,6 +2960,9 @@
           ${parts.join("")}
         </div>
       `;
+      if (this._historyExpanded && this._historyData && this._scrubX !== null) {
+        this._applyScrubDom();
+      }
     }
 
     _renderDrawer(prefs) {
@@ -2162,6 +3534,505 @@
           </div>
           <div class="${tiles.length > 1 ? "grid-2" : "grid-1"}">
             ${tiles.join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    _renderHistoryGraph(model) {
+      const range = this._historyRange || "24h";
+      const cacheKey = `${this._entityId}:${range}`;
+      const data = this._historyData || this._historyCache[cacheKey]?.data || null;
+
+      let subText = `${range} temp, runtime & air quality`;
+      let collapsedChip = "";
+      if (data) {
+        const parts = this._historyExpanded
+          ? [`HVAC ${formatDurationShort(data.hvac.totalHvacMs)}`]
+          : [`${data.range}`, `HVAC ${formatDurationShort(data.hvac.totalHvacMs)}`];
+        if (data.hvac.totalHvacMs < 5000 && data.hvac.totalFanMs >= 5000) {
+          parts.push(`Fan ${formatDurationShort(data.hvac.totalFanMs)}`);
+        }
+        if (data.humid && data.humid.totalMs >= 5000) {
+          parts.push(`Hum ${formatDurationShort(data.humid.totalMs)}`);
+        }
+        if (data.dehum && data.dehum.totalMs >= 5000) {
+          parts.push(`Dehum ${formatDurationShort(data.dehum.totalMs)}`);
+        }
+        subText = parts.join(" · ");
+        if (!this._historyExpanded && data.hvac.totalHvacMs >= 5000) {
+          collapsedChip = `<span class="chip tnums">${escapeHtml(formatDurationShort(data.hvac.totalHvacMs))} HVAC</span>`;
+        }
+      }
+
+      const rangeBtns = Object.keys(HISTORY_RANGES)
+        .map(
+          (r) => `
+            <button
+              type="button"
+              class="hist-range-btn tnums"
+              aria-pressed="${range === r ? "true" : "false"}"
+              data-action="set-history-range"
+              data-range="${r}"
+            >${r}</button>
+          `
+        )
+        .join("");
+
+      const rightHtml = this._historyExpanded
+        ? `
+          <div class="hist-range-seg" role="group" aria-label="History time range">
+            ${rangeBtns}
+          </div>
+          <button
+            type="button"
+            class="hist-chev"
+            aria-expanded="true"
+            aria-label="Collapse history graph"
+            data-action="toggle-history"
+          ><ha-icon icon="mdi:chevron-down"></ha-icon></button>
+        `
+        : `
+          ${collapsedChip}
+          <button
+            type="button"
+            class="hist-chev"
+            aria-expanded="false"
+            aria-label="Expand history graph"
+            data-action="toggle-history"
+          ><ha-icon icon="mdi:chevron-down"></ha-icon></button>
+        `;
+
+      let bodyHtml = "";
+      if (this._historyExpanded) {
+        const progressHtml = this._historyLoading
+          ? `<div class="hist-progress"><div class="hist-progress-bar"></div></div>`
+          : "";
+
+        let innerHtml = "";
+        if (this._historyError && !data) {
+          innerHtml = `<div class="hist-empty">${escapeHtml(this._historyError)}</div>`;
+        } else if (!data && this._historyLoading) {
+          innerHtml = `<div class="hist-empty">Loading ${escapeHtml(range)} history…</div>`;
+        } else if (!data || !data.hasAnyHistory) {
+          innerHtml = `<div class="hist-empty">No recorded history for this window</div>`;
+        } else {
+          const tempHumHtml = this._renderTempHumPanel(data, model);
+          const lanesHtml = this._renderRuntimeLanes(data);
+          const iaqHtml = this._renderAirQualityPanel(data, model);
+          innerHtml = `
+            <div class="hist-scrub-bar tnums" data-scrubbing="false">
+              <span class="hist-scrub-time">Last ${escapeHtml(data.range)}</span>
+              <span class="hist-scrub-vals">${this._buildIdleScrubSummary(data, model)}</span>
+            </div>
+            <div class="hist-scrub-zone">
+              ${tempHumHtml}
+              ${lanesHtml}
+              ${iaqHtml}
+            </div>
+          `;
+        }
+
+        bodyHtml = `
+          <div class="hist-body${this._historyLoading ? " loading" : ""}">
+            ${progressHtml}
+            ${innerHtml}
+          </div>
+        `;
+      }
+
+      return `
+        <div class="tile hist-tile">
+          <div class="hist-hdr">
+            <button
+              type="button"
+              class="hist-hdr-main"
+              aria-expanded="${this._historyExpanded ? "true" : "false"}"
+              data-action="toggle-history"
+            >
+              <div class="icon-badge${this._historyExpanded ? " info" : ""}">
+                <ha-icon icon="mdi:chart-timeline-variant"></ha-icon>
+              </div>
+              <div class="hist-hdr-text">
+                <div class="hist-hdr-title">History &amp; Runtime</div>
+                <div class="hist-hdr-sub tnums">${escapeHtml(subText)}</div>
+              </div>
+            </button>
+            <div class="hist-hdr-right">
+              ${rightHtml}
+            </div>
+          </div>
+          ${bodyHtml}
+        </div>
+      `;
+    }
+
+    _renderTempHumPanel(data, model) {
+      const hasTemp = data.temp.values.some((v) => v !== null);
+      const hasHum = data.hum.values.some((v) => v !== null);
+      if (!hasTemp && !hasHum) return "";
+
+      const W = CHART_WIDTH;
+      const H = TEMP_CHART_HEIGHT;
+      const padT = 13;
+      const padB = 14;
+
+      // Left axis: Indoor Temp (include setpoints only when within 4° of indoor min/max)
+      let tLow = data.temp.min ?? 65;
+      let tHigh = data.temp.max ?? 75;
+      for (const spArr of [data.heatSetpoint, data.coolSetpoint]) {
+        for (const v of spArr) {
+          if (v !== null && v >= tLow - 4 && v <= tHigh + 4) {
+            if (v < tLow) tLow = v;
+            if (v > tHigh) tHigh = v;
+          }
+        }
+      }
+      const tPad = Math.max(0.8, (tHigh - tLow) * 0.14);
+      let tMin = Math.floor(tLow - tPad);
+      let tMax = Math.ceil(tHigh + tPad);
+      if (tMax - tMin < 4) {
+        const mid = (tMax + tMin) / 2;
+        tMin = Math.floor(mid - 2);
+        tMax = Math.ceil(mid + 2);
+      }
+
+      // Right axis: Indoor Humidity
+      let hMin = hasHum ? Math.max(0, Math.floor(data.hum.min - 3)) : 20;
+      let hMax = hasHum ? Math.min(100, Math.ceil(data.hum.max + 3)) : 70;
+      if (hMax - hMin < 10) {
+        hMax = Math.min(100, hMax + Math.ceil((10 - (hMax - hMin)) / 2));
+        hMin = Math.max(0, hMax - 10);
+      }
+
+      const tempCurve = hasTemp
+        ? buildMonotoneCurve(data.temp.values, tMin, tMax, W, H, padT, padB)
+        : { linePath: "", areaPath: "", dots: [] };
+      const humCurve = hasHum
+        ? buildMonotoneCurve(data.hum.values, hMin, hMax, W, H, padT, padB)
+        : { linePath: "", areaPath: "", dots: [] };
+
+      const heatSpPath = hasTemp
+        ? buildStepPath(data.heatSetpoint, tMin, tMax, W, H, padT, padB)
+        : "";
+      const coolSpPath = hasTemp
+        ? buildStepPath(data.coolSetpoint, tMin, tMax, W, H, padT, padB)
+        : "";
+
+      const legendLeft = hasTemp
+        ? `
+          <span class="hist-legend-item tnums">
+            <span class="hist-dot" style="background:#ff9800"></span>
+            <span class="hist-val-main">${escapeHtml(formatChartTemp(data.temp.current, model.tempUnit))}</span>
+            <span class="hist-val-sub">${escapeHtml(formatChartTemp(data.temp.min, "°"))}–${escapeHtml(formatChartTemp(data.temp.max, "°"))}</span>
+          </span>
+        `
+        : "";
+      const legendRight = hasHum
+        ? `
+          <span class="hist-legend-item tnums">
+            <span class="hist-dot" style="background:#00bcd4"></span>
+            <span class="hist-val-main">${Math.round(data.hum.current)}%</span>
+            <span class="hist-val-sub">${Math.round(data.hum.min)}–${Math.round(data.hum.max)}%</span>
+          </span>
+        `
+        : "";
+
+      const svgParts = [
+        `<defs>
+          <linearGradient id="resideo-temp-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#ff9800" stop-opacity="0.18"/>
+            <stop offset="100%" stop-color="#ff9800" stop-opacity="0"/>
+          </linearGradient>
+          <linearGradient id="resideo-hum-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#00bcd4" stop-opacity="0.08"/>
+            <stop offset="100%" stop-color="#00bcd4" stop-opacity="0"/>
+          </linearGradient>
+        </defs>`,
+        `<line x1="0" y1="${(H * 0.333).toFixed(1)}" x2="${W}" y2="${(H * 0.333).toFixed(1)}" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3" stroke-width="1" vector-effect="non-scaling-stroke"/>`,
+        `<line x1="0" y1="${(H * 0.667).toFixed(1)}" x2="${W}" y2="${(H * 0.667).toFixed(1)}" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3" stroke-width="1" vector-effect="non-scaling-stroke"/>`,
+      ];
+
+      if (heatSpPath) {
+        svgParts.push(
+          `<path d="${heatSpPath}" fill="none" stroke="#ff8100" stroke-width="1" stroke-dasharray="2 3" stroke-opacity="0.42" vector-effect="non-scaling-stroke"/>`
+        );
+      }
+      if (coolSpPath) {
+        svgParts.push(
+          `<path d="${coolSpPath}" fill="none" stroke="#2b9af9" stroke-width="1" stroke-dasharray="2 3" stroke-opacity="0.38" vector-effect="non-scaling-stroke"/>`
+        );
+      }
+      if (humCurve.areaPath) {
+        svgParts.push(`<path d="${humCurve.areaPath}" fill="url(#resideo-hum-grad)"/>`);
+      }
+      if (humCurve.linePath) {
+        svgParts.push(
+          `<path d="${humCurve.linePath}" fill="none" stroke="#00bcd4" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`
+        );
+      }
+      if (tempCurve.areaPath) {
+        svgParts.push(`<path d="${tempCurve.areaPath}" fill="url(#resideo-temp-grad)"/>`);
+      }
+      if (tempCurve.linePath) {
+        svgParts.push(
+          `<path d="${tempCurve.linePath}" fill="none" stroke="#ff9800" stroke-width="2" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`
+        );
+      }
+      for (const dot of humCurve.dots) {
+        svgParts.push(`<circle cx="${dot.x.toFixed(1)}" cy="${dot.y.toFixed(1)}" r="2.2" fill="#00bcd4"/>`);
+      }
+      for (const dot of tempCurve.dots) {
+        svgParts.push(`<circle cx="${dot.x.toFixed(1)}" cy="${dot.y.toFixed(1)}" r="2.5" fill="#ff9800"/>`);
+      }
+
+      return `
+        <div class="hist-panel">
+          <div class="hist-legend">
+            ${legendLeft}
+            ${legendRight}
+          </div>
+          <div class="hist-plot temp">
+            <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+              ${svgParts.join("")}
+            </svg>
+            ${hasTemp ? `<span class="hist-axis-lbl tl tnums">${tMax}°</span><span class="hist-axis-lbl bl tnums">${tMin}°</span>` : ""}
+            ${hasHum ? `<span class="hist-axis-lbl tr tnums">${hMax}%</span><span class="hist-axis-lbl br tnums">${hMin}%</span>` : ""}
+            <div class="hist-crosshair"></div>
+          </div>
+        </div>
+      `;
+    }
+
+    _renderRuntimeLanes(data) {
+      const W = CHART_WIDTH;
+      const hvac = data.hvac;
+
+      const stagePills = HVAC_STAGE_ORDER.filter(
+        (key) => (hvac.stageDurations[key] || 0) >= 5000
+      ).map((key) => {
+        const meta = HVAC_MODE_META[key];
+        return `
+          <span class="hist-stage-item tnums">
+            <span class="hist-dot" style="background:${meta.color}"></span>
+            <span>${escapeHtml(meta.shortLabel)} ${escapeHtml(formatDurationShort(hvac.stageDurations[key]))}</span>
+          </span>
+        `;
+      });
+
+      const hvacRects = hvac.blocks
+        .map((blk) => {
+          const meta = HVAC_MODE_META[blk.mode];
+          if (!meta) return "";
+          const x = Math.max(0, (blk.xPct / 100) * W);
+          const rawW = Math.max(1.1, (blk.wPct / 100) * W);
+          const w = Math.min(W - x, rawW);
+          if (w <= 0) return "";
+          if (blk.mode === "fan") {
+            return `<rect x="${x.toFixed(2)}" y="3" width="${w.toFixed(2)}" height="8" rx="1.5" fill="${meta.color}" opacity="0.68"/>`;
+          }
+          return `<rect x="${x.toFixed(2)}" y="0" width="${w.toFixed(2)}" height="14" rx="1.5" fill="${meta.color}"/>`;
+        })
+        .join("");
+
+      const lanes = [
+        `
+          <div class="hist-lane">
+            <div class="hist-lane-hdr">
+              <span class="hist-lane-title">
+                <span>HVAC</span>
+                <span class="hist-lane-total tnums${hvac.totalHvacMs < 5000 ? " muted" : ""}">${escapeHtml(formatDurationShort(hvac.totalHvacMs))}</span>
+              </span>
+              ${stagePills.length > 0 ? `<div class="hist-stage-pills">${stagePills.join("")}</div>` : ""}
+            </div>
+            <div class="hist-track hvac">
+              <svg viewBox="0 0 ${W} 14" preserveAspectRatio="none" aria-hidden="true">${hvacRects}</svg>
+              <div class="hist-crosshair"></div>
+            </div>
+          </div>
+        `,
+      ];
+
+      const renderMoistureLane = (label, laneData, color, cls) => {
+        if (!laneData) return "";
+        const rects = laneData.blocks
+          .map((blk) => {
+            const x = Math.max(0, (blk.xPct / 100) * W);
+            const rawW = Math.max(1.1, (blk.wPct / 100) * W);
+            const w = Math.min(W - x, rawW);
+            return w > 0
+              ? `<rect x="${x.toFixed(2)}" y="0" width="${w.toFixed(2)}" height="8" rx="1.5" fill="${color}"/>`
+              : "";
+          })
+          .join("");
+        return `
+          <div class="hist-lane">
+            <div class="hist-lane-hdr">
+              <span class="hist-lane-title">
+                <span>${escapeHtml(label)}</span>
+                <span class="hist-lane-total ${laneData.totalMs >= 5000 ? cls : "muted"} tnums">${escapeHtml(formatDurationShort(laneData.totalMs))}</span>
+              </span>
+            </div>
+            <div class="hist-track moisture">
+              <svg viewBox="0 0 ${W} 8" preserveAspectRatio="none" aria-hidden="true">${rects}</svg>
+              <div class="hist-crosshair"></div>
+            </div>
+          </div>
+        `;
+      };
+
+      lanes.push(renderMoistureLane("Humidifier", data.humid, "#00bcd4", "hum"));
+      lanes.push(renderMoistureLane("Dehumidifier", data.dehum, "#7e57c2", "dehum"));
+
+      const span = data.endMs - data.startMs;
+      const ticks = [0, 0.25, 0.5, 0.75, 1]
+        .map((frac, i) => `<span>${escapeHtml(formatTickLabel(data.startMs + frac * span, data.range, i === 4))}</span>`)
+        .join("");
+
+      return `
+        <div class="hist-lanes">
+          ${lanes.filter(Boolean).join("")}
+          <div class="hist-xaxis tnums">${ticks}</div>
+        </div>
+      `;
+    }
+
+    _renderAirQualityPanel(data, model) {
+      const hasCo2 = Boolean(data.co2 && data.co2.values.some((v) => v !== null));
+      const hasVoc = Boolean(data.voc && data.voc.values.some((v) => v !== null));
+      if (!hasCo2 && !hasVoc) return "";
+
+      const W = CHART_WIDTH;
+      const H = IAQ_CHART_HEIGHT;
+      const padT = 12;
+      const padB = 14;
+
+      let cMin = 400;
+      let cMax = 1000;
+      if (hasCo2) {
+        const span = Math.max(data.co2.max - data.co2.min, 60);
+        cMin = Math.max(350, Math.floor((data.co2.min - span * 0.12) / 10) * 10);
+        cMax = Math.ceil((data.co2.max + span * 0.16) / 10) * 10;
+      }
+
+      let vMin = 0;
+      let vMax = 100;
+      if (hasVoc) {
+        const vSpan = Math.max(data.voc.max - data.voc.min, 10);
+        vMin = Math.max(0, Math.floor(data.voc.min - vSpan * 0.12));
+        vMax = Math.ceil(data.voc.max + vSpan * 0.16);
+      }
+
+      const co2Curve = hasCo2
+        ? buildMonotoneCurve(data.co2.values, cMin, cMax, W, H, padT, padB)
+        : { linePath: "", areaPath: "", dots: [] };
+      const vocCurve = hasVoc
+        ? buildMonotoneCurve(data.voc.values, vMin, vMax, W, H, padT, padB)
+        : { linePath: "", areaPath: "", dots: [] };
+
+      const svgParts = [
+        `<defs>
+          <linearGradient id="resideo-co2-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#43a047" stop-opacity="0.16"/>
+            <stop offset="100%" stop-color="#43a047" stop-opacity="0"/>
+          </linearGradient>
+          <linearGradient id="resideo-voc-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#ab47bc" stop-opacity="0.14"/>
+            <stop offset="100%" stop-color="#ab47bc" stop-opacity="0"/>
+          </linearGradient>
+        </defs>`,
+      ];
+
+      if (hasCo2) {
+        const mapY = (v) => padT + (1 - (v - cMin) / Math.max(1, cMax - cMin)) * (H - padT - padB);
+        if (cMax > 800) {
+          const yTopWarn = Math.max(0, mapY(Math.min(cMax, 1200)));
+          const yBotWarn = Math.min(H, mapY(Math.max(cMin, 800)));
+          if (yBotWarn > yTopWarn) {
+            svgParts.push(
+              `<rect x="0" y="${yTopWarn.toFixed(1)}" width="${W}" height="${(yBotWarn - yTopWarn).toFixed(1)}" fill="var(--warning-color, #ffa600)" fill-opacity="0.08"/>`
+            );
+          }
+          if (cMin < 800) {
+            const y800 = mapY(800);
+            svgParts.push(
+              `<line x1="0" y1="${y800.toFixed(1)}" x2="${W}" y2="${y800.toFixed(1)}" stroke="var(--warning-color, #ffa600)" stroke-opacity="0.28" stroke-dasharray="2 3" stroke-width="1" vector-effect="non-scaling-stroke"/>`
+            );
+          }
+        }
+        if (cMax > 1200) {
+          const yTopBad = 0;
+          const yBotBad = Math.min(H, mapY(Math.max(cMin, 1200)));
+          if (yBotBad > yTopBad) {
+            svgParts.push(
+              `<rect x="0" y="0" width="${W}" height="${yBotBad.toFixed(1)}" fill="var(--error-color, #db4437)" fill-opacity="0.09"/>`
+            );
+          }
+        }
+      }
+
+      if (hasVoc && !hasCo2 && vocCurve.areaPath) {
+        svgParts.push(`<path d="${vocCurve.areaPath}" fill="url(#resideo-voc-grad)"/>`);
+      }
+      if (vocCurve.linePath) {
+        svgParts.push(
+          `<path d="${vocCurve.linePath}" fill="none" stroke="#ab47bc" stroke-width="1.5"${hasCo2 ? ' stroke-dasharray="3 2"' : ""} stroke-linecap="round" vector-effect="non-scaling-stroke"/>`
+        );
+      }
+      if (co2Curve.areaPath) {
+        svgParts.push(`<path d="${co2Curve.areaPath}" fill="url(#resideo-co2-grad)"/>`);
+      }
+      if (co2Curve.linePath) {
+        svgParts.push(
+          `<path d="${co2Curve.linePath}" fill="none" stroke="#43a047" stroke-width="1.75" stroke-linecap="round" vector-effect="non-scaling-stroke"/>`
+        );
+      }
+      for (const dot of vocCurve.dots) {
+        svgParts.push(`<circle cx="${dot.x.toFixed(1)}" cy="${dot.y.toFixed(1)}" r="2" fill="#ab47bc"/>`);
+      }
+      for (const dot of co2Curve.dots) {
+        svgParts.push(`<circle cx="${dot.x.toFixed(1)}" cy="${dot.y.toFixed(1)}" r="2.2" fill="#43a047"/>`);
+      }
+
+      const items = [];
+      if (hasCo2) {
+        items.push(`
+          <span class="hist-legend-item tnums">
+            <span class="hist-dot" style="background:#43a047"></span>
+            <span class="hist-val-main">${Math.round(data.co2.current)} ppm</span>
+            <span class="hist-val-sub">${Math.round(data.co2.min)}–${Math.round(data.co2.max)}</span>
+          </span>
+        `);
+      }
+      if (hasVoc) {
+        items.push(`
+          <span class="hist-legend-item tnums">
+            <span class="hist-dot" style="background:#ab47bc"></span>
+            <span class="hist-val-main">VOC ${Math.round(data.voc.current)}</span>
+            <span class="hist-val-sub">${Math.round(data.voc.min)}–${Math.round(data.voc.max)}</span>
+          </span>
+        `);
+      }
+
+      const qualRaw = model.airQuality || model.co2Quality;
+      const qualLabel = formatCamelLabel(qualRaw);
+      const tone = qualityTone(qualRaw);
+      const qualCls =
+        tone === "good" ? "chip-good" : tone === "warn" ? "chip-warn" : tone === "bad" ? "chip-bad" : "";
+
+      return `
+        <div class="hist-panel">
+          <div class="hist-legend">
+            <div class="meta-badges">${items.join("")}</div>
+            ${qualLabel ? `<span class="chip ${qualCls}">${escapeHtml(qualLabel)}</span>` : ""}
+          </div>
+          <div class="hist-plot iaq">
+            <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+              ${svgParts.join("")}
+            </svg>
+            ${hasCo2 ? `<span class="hist-axis-lbl tl tnums">${cMax}</span><span class="hist-axis-lbl bl tnums">${cMin}</span>` : ""}
+            ${hasVoc ? `<span class="hist-axis-lbl tr tnums">${vMax}</span><span class="hist-axis-lbl br tnums">${vMin}</span>` : ""}
+            <div class="hist-crosshair"></div>
           </div>
         </div>
       `;
